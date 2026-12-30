@@ -36,20 +36,20 @@ priv fn schema_obj(props: std.json.Value, required: Vec<str>) -> std.json.Value 
     o.finish()
 }
 
-priv fn mk_tool(name: str, description: str, parameters: std.json.Value) -> bloodbath.client.Tool {
+priv fn mk_tool(name: str, description: str, move parameters: std.json.Value) -> bloodbath.client.Tool {
     bloodbath.client.Tool {
         tool_type: "function",
         function: bloodbath.client.FunctionDef {
             name: name.clone(),
             description: description.clone(),
-            parameters: parameters.clone(),
+            parameters,
         },
     }
 }
 
 /// Return all 22 tool schemas for Blood Bath (NO Mesh tools).
 pub fn get_all_tools() -> Vec<bloodbath.client.Tool> {
-    let tools: Vec<bloodbath.client.Tool> = []
+    let tools: Vec<bloodbath.client.Tool> = Vec.with_capacity(22u64)
 
     // 1. read_file
     let p1 = std.json.object()
@@ -222,9 +222,9 @@ pub fn get_tools_for_role(role: bloodbath.AgentRole) -> Vec<bloodbath.client.Too
         return all
     }
     let filtered: Vec<bloodbath.client.Tool> = []
-    for t in all {
+    for t in move all {
         if bloodbath.is_verifier_tool(t.function.name) {
-            filtered.push(t.clone())
+            filtered.push(move t)
         }
     }
     filtered

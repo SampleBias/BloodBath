@@ -26,32 +26,6 @@ test "parse_review and assess_review enforce 100-pt rubric, category caps, and b
     assert qc_blk.verdict == .Blocked
 }
 
-test "all-red Markdown renderer emits zero non-red ANSI sequences" {
-    provide { std.sys.Env.Test } {
-        let md = bloodbath.ui.MarkdownStream.new()
-        let lines: Vec<str> = [
-            "# Heading One",
-            "## Heading Two",
-            "Normal text with **bold** and `inline_code`.",
-            "> Blockquote line",
-            "```blood",
-            "pub fn main() -> u8 { 0u8 }",
-            "```",
-        ]
-        for line in lines {
-            let rendered = md.render_line(line)
-            // Every escape color must come from the all-red 24-bit RGB palette (`38;2;<R>;<G>;<B>` where R > 100 and G/B <= 80).
-            assert !rendered.contains("38;2;0;")
-            assert !rendered.contains("\x1b[32m")
-            assert !rendered.contains("\x1b[34m")
-            assert !rendered.contains("\x1b[36m")
-            assert !rendered.contains("\x1b[33m")
-            assert !rendered.contains("\x1b[35m")
-            assert !bloodbath.ui.strip_ansi(rendered).is_empty()
-        }
-    }
-}
-
 test "RunReport serializes schema=1 JSON with gates and QC decision" {
     let report = RunReport {
         task: "Fix parser",
@@ -107,6 +81,7 @@ test "end-to-end stubbed run_turn executes read_file tool call and returns final
         std.sys.FsSys,
         std.sys.SystemProcess,
         std.sys.Stdio.Capture,
+        std.sys.Tty.Live,
         http.Client.Stub(move stub_cfg),
     } {
         std.sys.Fs.make_dir_all("/demo/src")?
@@ -121,11 +96,11 @@ test "end-to-end stubbed run_turn executes read_file tool call and returns final
 
         let ctx = bloodbath.project.ProjectContext.from_root("/demo")
         let conv = Conversation.new("system")
-        let exec = bloodbath.tools.ToolExecutor.new(ctx, cfg.clone(), .Implementer, .None)
-        let arch = bloodbath.ui.ReasoningArchive.new()
+        let exec = bloodbath.tools.ToolExecutor.new(ctx, cfg, .Implementer, .None)
+        let ui = bloodbath.ui.SessionUI { silent: true }
         let metrics = MetricsRecorder.new(.None, "t-1")
 
-        let out = run_turn(mut cfg, mut conv, mut exec, mut arch, metrics, "Read src/app.blood", false, true)
+        let out = run_turn(mut cfg, mut conv, mut exec, mut ui, metrics, "Read src/app.blood", false)
         assert out.error.is_none()
         assert out.rounds == 1u32
         // Tool result from read_file must be recorded in conversation history!

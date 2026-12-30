@@ -10,6 +10,20 @@ test "tool definitions expose all 22 non-Mesh tools and restrict Verifier to 7 r
     }
 }
 
+test "cached tool schemas follow the executor role across requests" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.FsSys } {
+        let cfg = bloodbath.Config.load_in("/data", false)?
+        let ctx = bloodbath.project.ProjectContext.from_root("/work")
+        let ex = ToolExecutor.new(ctx, cfg, .Implementer, .None)
+        assert ex.advertised_tools() is .Some(all) && all.len() == 22u64
+        assert ex.advertised_tools() is .Some(again) && again.len() == 22u64
+        ex.role = .Verifier
+        let .Some(read_only) = ex.advertised_tools() else { assert false; return }
+        assert read_only.len() == 7u64
+        for t in read_only { assert bloodbath.is_verifier_tool(t.function.name) }
+    }
+}
+
 test "read_file extracts Blood outline, symbol block, and caches unchanged reads" {
     provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/repo/src")?
@@ -88,4 +102,30 @@ test "blood_tools diagnostic JSON summarizer handles check and lint output" {
     let lint_json = "{\"schema_version\":1,\"findings\":[{\"rule\":\"unwired_export\",\"severity\":\"warning\",\"file\":\"src/a.blood\",\"line\":10,\"message\":\"unused\",\"fix\":\"wire it\"}]}"
     let ls = summarize_blood_json("lint", lint_json, "")
     assert ls.contains("Lint findings (1)") && ls.contains("unwired_export")
+}
+
+test "numbered ranges and edits preserve Unicode, line endings and untouched bytes" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live } {
+        let ctx = bloodbath.project.ProjectContext.from_root("/p")
+        let cache = ReadFileCache.new()
+        let store = OutputStore.new("/p/.ev")
+        std.sys.Fs.make_dir_all("/p")?
+        let data = "first 🩸\r\nsecond\nthird\r\nLast"
+        std.sys.write_text("/p/text.txt", data)?
+        assert format_numbered_lines(data, .Some(1u64), .Some(2u64)) == "[lines 1-2 of 4]\n1: first 🩸\n2: second"
+        assert format_numbered_lines("", .None, .None) == "(empty file)"
+        assert format_numbered_lines("one\n\n", .Some(2u64), .None) == "[lines 2-2 of 2]\n2: "
+        let args = std.json.Value.parse(r#"{"file_path":"text.txt","start_line":2,"end_line":3,"new_text":"語"}"#)?
+        assert exec_edit_file(ctx, mut cache, args).contains("Replaced lines 2-3")
+        assert std.sys.Fs.read_text("/p/text.txt")? == "first 🩸\r\n語\r\nLast"
+        let next = std.json.Value.parse(r#"{"file_path":"text.txt","start_line":1,"new_text":"🩸\r\n"}"#)?
+        assert exec_edit_file(ctx, mut cache, next).contains("Replaced lines 1-1")
+        let edit = std.json.Value.parse(r#"{"file_path":"text.txt","old_text":"語","new_text":"Blood"}"#)?
+        assert exec_edit_file(ctx, mut cache, edit).contains("Replaced 1 occurrence")
+        let grep = std.json.Value.parse(r#"{"pattern":"BLoOd","literal":true,"case_insensitive":true,"include_ext":" TXT "}"#)?
+        assert exec_enhanced_grep(ctx, mut store, grep).contains("text.txt:2: Blood")
+        let bad = std.json.Value.parse(r#"{"file_path":"text.txt","start_line":3,"end_line":4,"new_text":"oops"}"#)?
+        assert exec_edit_file(ctx, mut cache, bad).contains("invalid line range")
+        assert std.sys.Fs.read_text("/p/text.txt")? == "🩸\r\nBlood\r\nLast"
+    }
 }

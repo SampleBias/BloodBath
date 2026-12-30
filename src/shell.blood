@@ -1,12 +1,80 @@
 /// Interactive shell mode (`!`) and one-shot `!<cmd>` execution with live `!cd` directory tracking.
 namespace bloodbath
 
+/// The ANSI scanner carries long control strings between calls, but expects
+/// each short escape sequence in a single slice. Leave a split CSI in the pipe
+/// buffer until its final byte arrives. Bound the lookbehind for malformed data.
+priv fn shell_ready_prefix(raw: [u8]) -> u64 {
+    let end = std.bytes.utf8_safe_prefix_len(raw, raw.len())
+    let i = end
+    while i > 0u64 && end - i < 256u64 && raw[i - 1u64] >= 0x20u8 && raw[i - 1u64] <= 0x3Fu8 {
+        i -= 1u64
+    }
+    if i >= 2u64 && raw[i - 2u64] == 0x1Bu8 && raw[i - 1u64] == '[' { return i - 2u64 }
+    if i >= 2u64 && raw[i - 2u64] == 0xC2u8 && raw[i - 1u64] == 0x9Bu8 { return i - 2u64 }
+    if i > 0u64 && raw[i - 1u64] == 0x1Bu8 { return i - 1u64 }
+    end
+}
+
+/// Keep the two output streams in write order, and never let the child change
+/// the terminal margins. Retain partial UTF-8 and escape sequences across reads.
+priv fn stream_shell_command(
+    cmd: std.sys.Command,
+    mut header: bloodbath.ui.LaunchHeader,
+) -> std.sys.Exit needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options)?
+    let raw = std.bytes.Bytes.new()
+    let clean = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    let need_newline = false
+    loop {
+        let n = child.read_stdout_some(mut raw) catch {
+            err => {
+                std.sys.IoChild.abort(move child)
+                fail err
+            }
+        }
+        let end = if n == 0u64 { raw.len() } else { shell_ready_prefix(raw.view_of()) }
+        if end > 0u64 {
+            ansi.strip_into(raw.view_of()[0u64..end], mut pending, ansi.Strip.All, mut clean)
+            raw.consume(end)
+            if !clean.is_empty() {
+                let chunk = std.text.from_utf8_lossy(clean.view_of())
+                header.refresh(true)
+                bloodbath.ui.write_out_quiet(bloodbath.ui.primary(chunk))
+                need_newline = !chunk.ends_with("\n")
+                clean.clear()
+            }
+        }
+        if n == 0u64 { break }
+    }
+    if need_newline { bloodbath.ui.write_out_quiet("\n") }
+    std.sys.IoChild.close_exit(move child)?
+}
+
+test "shell streaming waits for a split escape or Unicode scalar without delaying other text" {
+    assert shell_ready_prefix("done!") == 5u64
+    assert shell_ready_prefix("ok\x1b") == 2u64
+    assert shell_ready_prefix("ok\x1b[1;38;2") == 2u64
+    assert shell_ready_prefix("ok\x1b[0m") == 6u64
+    let bytes: [u8] = "ok🩸"
+    for n in 3u64..6u64 {
+        assert shell_ready_prefix(bytes[0u64..n]) == 2u64
+    }
+    assert shell_ready_prefix(bytes) == bytes.len()
+}
+
 /// Execute a single shell command (e.g. from `!<cmd>` or inside `!` shell mode).
 /// Updates `ctx` in place when the command is `cd <dir>`.
 pub fn run_shell_line(
     mut ctx: bloodbath.project.ProjectContext,
+    mut header: bloodbath.ui.LaunchHeader,
     raw_command: str,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
     let trimmed = raw_command.trim()
     if trimmed.is_empty() {
         return true
@@ -32,27 +100,15 @@ pub fn run_shell_line(
     cmd.cwd = ctx.cwd.clone()
     cmd.timeout_ns = 300_000_000_000u64
 
-    let out = try { std.sys.Process.run_status(cmd)? } catch {
+    let status = try { stream_shell_command(cmd, mut header)? } catch {
         std.sys.IoError { kind, .. } => {
             bloodbath.ui.print_error("Shell execution failed: ${kind}")
             return false
         }
     }
-    if !out.stdout.is_empty() {
-        bloodbath.ui.write_out_quiet(bloodbath.ui.red_crimson(out.stdout))
-        if !out.stdout.ends_with("\n") {
-            bloodbath.ui.write_out_quiet("\n")
-        }
-    }
-    if !out.stderr.is_empty() {
-        bloodbath.ui.write_out_quiet(bloodbath.ui.red_warn(out.stderr))
-        if !out.stderr.ends_with("\n") {
-            bloodbath.ui.write_out_quiet("\n")
-        }
-    }
-    let code = bloodbath.tools.exit_code_of(out.status)
+    let code = bloodbath.tools.exit_code_of(status)
     if code != 0i32 {
-        bloodbath.ui.print_info("Shell exited with code ${code}")
+        bloodbath.ui.print_warning("Shell exited with code ${code}")
     }
     code == 0i32
 }

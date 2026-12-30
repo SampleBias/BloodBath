@@ -40,17 +40,16 @@ pub fn ReadFileCache.record(mut cache: ReadFileCache, path: str, fp: FileFingerp
 pub fn extract_blood_outline(content: str) -> str {
     let out: Vec<str> = []
     let line_no: u64 = 0u64
-    for raw in content.lines() {
+    for raw in content.lines_views() {
         line_no += 1u64
-        let trimmed = raw.trim()
+        let trimmed = raw.trim_view()
         if is_outline_header(trimmed) {
-            let clean = if trimmed.len() > 140u64 {
+            if trimmed.len() > 140u64 {
                 let cut = trimmed.floor_char_boundary(140u64)
-                "${trimmed[0u64..cut]}..."
+                out.push("${line_no}: ${trimmed[0u64..cut]}...")
             } else {
-                trimmed
+                out.push("${line_no}: ${trimmed}")
             }
-            out.push("${line_no}: ${clean}")
         }
     }
     if out.is_empty() {
@@ -86,17 +85,14 @@ priv fn is_outline_header(trimmed: str) -> bool {
 /// Find a named Blood symbol definition (`fn`, `struct`, `enum`, `trait`, `service`, `layer`, `const`, `type`)
 /// and return its numbered lines through the matching closing brace.
 pub fn extract_blood_symbol(content: str, symbol: str) -> Option<str> {
-    let needle = symbol.trim()
+    let needle = symbol.trim_view()
     if needle.is_empty() {
         return .None
     }
-    let lines: Vec<str> = []
-    for l in content.lines() {
-        lines.push(l.clone())
-    }
+    let lines = content.lines_views()
     let start_idx: Option<u64> = .None
     for i in 0u64..lines.len() {
-        let t = lines[i].trim()
+        let t = lines[i].trim_view()
         if !is_outline_header(t) {
             continue
         }
@@ -148,27 +144,20 @@ priv fn contains_ident_token(line: str, needle: str) -> bool {
     if needle.is_empty() || needle.len() > line.len() {
         return false
     }
-    let limit = line.len() - needle.len()
-    let i: u64 = 0u64
-    while i <= limit {
-        if line[i..(i + needle.len())] == needle {
-            let left_ok = i == 0u64 || !is_ident_byte(line.byte(i - 1u64))
-            let right_pos = i + needle.len()
-            let right_ok = right_pos >= line.len() || !is_ident_byte(line.byte(right_pos))
-            if left_ok && right_ok {
-                return true
-            }
-        }
-        i += 1u64
+    let start = 0u64
+    while start < line.len() {
+        let .Some(i) = line.find_sub_in(start, line.len(), needle) else { break }
+        let end = i + needle.len()
+        let left_ok = i == 0u64 || !is_ident_byte(line.byte(i - 1u64))
+        let right_ok = end == line.len() || !is_ident_byte(line.byte(end))
+        if left_ok && right_ok { return true }
+        start = end
     }
     false
 }
 
 pub fn format_numbered_lines(content: str, start_line: Option<u64>, end_line: Option<u64>) -> str {
-    let lines: Vec<str> = []
-    for l in content.lines() {
-        lines.push(l.clone())
-    }
+    let lines = content.lines_views()
     let total = lines.len()
     if total == 0u64 {
         return "(empty file)"
@@ -180,12 +169,12 @@ pub fn format_numbered_lines(content: str, start_line: Option<u64>, end_line: Op
     if start_idx >= end_idx {
         return "(line range ${s1}..${e1} outside file with ${total} lines)"
     }
-    let out: Vec<str> = []
+    let out = "[lines ${start_idx + 1u64}-${end_idx} of ${total}]"
     for i in start_idx..end_idx {
-        out.push("${i + 1u64}: ${lines[i]}")
+        out.push("\n${i + 1u64}: ")
+        out.push(lines[i])
     }
-    let header = "[lines ${start_idx + 1u64}-${end_idx} of ${total}]\n"
-    "${header}${std.text.join(out, "\n")}"
+    out
 }
 
 pub fn exec_read_file(
@@ -249,10 +238,9 @@ pub fn exec_read_multiple_files(
     mut store: OutputStore,
     args: std.json.Value,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let .Some(fv) = args.get_view("file_paths") else {
+    let .Some(arr) = args.get_view("file_paths") else {
         return "Error: `file_paths` array is required."
     }
-    let arr = fv.to_owned()
     if !arr.is_array() || arr.len() == 0u64 {
         return "Error: `file_paths` must be a non-empty array of strings."
     }
@@ -260,7 +248,7 @@ pub fn exec_read_multiple_files(
     let sections: Vec<str> = []
     for i in 0u64..arr.len() {
         let .Some(iv) = arr.at_view(i) else { continue }
-        let .Some(fp) = iv.to_owned().as_str() else { continue }
+        let .Some(fp) = iv.as_str() else { continue }
         let sub = std.json.object()
         sub.push("file_path", bloodbath.client.json_str_val(fp))
         sub.push("outline", bloodbath.client.json_bool_val(outline))
@@ -302,17 +290,16 @@ pub fn exec_create_multiple_files(
     mut cache: ReadFileCache,
     args: std.json.Value,
 ) -> str needs { std.sys.Env, std.sys.Fs } {
-    let .Some(fv) = args.get_view("files") else {
+    let .Some(arr) = args.get_view("files") else {
         return "Error: `files` array is required."
     }
-    let arr = fv.to_owned()
     if !arr.is_array() {
         return "Error: `files` must be an array of {file_path, content} objects."
     }
     let results: Vec<str> = []
     for i in 0u64..arr.len() {
         if arr.at_view(i) is .Some(iv) {
-            results.push(exec_create_file(ctx, mut cache, iv.to_owned()))
+            results.push(exec_create_file(ctx, mut cache, iv))
         }
     }
     std.text.join(results, "\n")
@@ -344,7 +331,7 @@ pub fn exec_edit_file(
     let summary: str = ""
 
     if old_text_opt is .Some(old_text) && !old_text.is_empty() {
-        let count = count_occurrences(content, old_text)
+        let count = std.text.count(content, old_text)
         if count == 0u64 {
             return "Error: `old_text` not found in `${ctx.root_relative(resolved)}`. Re-read the target section first."
         }
@@ -354,26 +341,31 @@ pub fn exec_edit_file(
         updated = content.replace(old_text, new_text)
         summary = "Replaced ${count} occurrence(s) in `${ctx.root_relative(resolved)}`."
     } else if start_line is .Some(sl) {
-        let lines: Vec<str> = []
-        for l in content.lines() {
-            lines.push(l.clone())
-        }
+        let bytes: [u8] = content
+        let total = std.bytes.count_byte(bytes, '\n') + if content.is_empty() || content.ends_with("\n") { 0u64 } else { 1u64 }
         let el = end_line ?? sl
-        if sl == 0u64 || sl > lines.len() || el < sl || el > lines.len() {
-            return "Error: invalid line range ${sl}..${el} for `${ctx.root_relative(resolved)}` (${lines.len()} lines)."
+        if sl == 0u64 || el < sl || el > total {
+            return "Error: invalid line range ${sl}..${el} for `${ctx.root_relative(resolved)}` (${total} lines)."
         }
-        let rebuilt: Vec<str> = []
-        for i in 0u64..(sl - 1u64) {
-            rebuilt.push(lines[i].clone())
+        // Splice once at line boundaries. Leave the bytes and line endings of
+        // every untouched line intact, even for mixed LF and CRLF files.
+        let begin = 0u64
+        for _ in 1u64..sl {
+            begin = std.bytes.find_byte(bytes, begin, bytes.len(), '\n') + 1u64
         }
-        rebuilt.push(new_text.clone())
-        for i in el..lines.len() {
-            rebuilt.push(lines[i].clone())
+        let end = begin
+        for _ in sl..el {
+            end = std.bytes.find_byte(bytes, end, bytes.len(), '\n') + 1u64
         }
-        updated = std.text.join(rebuilt, "\n")
-        if content.ends_with("\n") && !updated.ends_with("\n") {
-            updated.push("\n")
+        end = std.bytes.find_byte(bytes, end, bytes.len(), '\n')
+        if end < bytes.len() {
+            if new_text.ends_with("\n") { end += 1u64 }
+            else if end > begin && bytes[end - 1u64] == '\r' { end -= 1u64 }
         }
+        updated = std.text.with_capacity(content.len() - (end - begin) + new_text.len())
+        updated.push(content[0u64..begin])
+        updated.push(new_text)
+        updated.push(content[end..content.len()])
         summary = "Replaced lines ${sl}-${el} in `${ctx.root_relative(resolved)}`."
     } else {
         return "Error: provide either `old_text` or `start_line` for `edit_file`."
@@ -389,24 +381,6 @@ pub fn exec_edit_file(
     ok
 }
 
-priv fn count_occurrences(haystack: str, needle: str) -> u64 {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return 0u64
-    }
-    let count: u64 = 0u64
-    let i: u64 = 0u64
-    let limit = haystack.len() - needle.len()
-    while i <= limit {
-        if haystack[i..(i + needle.len())] == needle {
-            count += 1u64
-            i += needle.len()
-        } else {
-            i += 1u64
-        }
-    }
-    count
-}
-
 pub fn exec_create_project_structure(
     ctx: bloodbath.project.ProjectContext,
     mut cache: ReadFileCache,
@@ -419,11 +393,11 @@ pub fn exec_create_project_structure(
     let created_files: u64 = 0u64
 
     if args.get_view("directories") is .Some(dv) {
-        let arr = dv.to_owned()
+        let arr = dv
         if arr.is_array() {
             for i in 0u64..arr.len() {
                 if arr.at_view(i) is .Some(iv) {
-                    if iv.to_owned().as_str() is .Some(rel) && !rel.trim().is_empty() {
+                    if iv.as_str() is .Some(rel) && !rel.trim().is_empty() {
                         let target = std.path.join_in(flavor, base, rel.trim())
                         let ok: bool = try { std.sys.Fs.make_dir_all(target)?; true } catch { std.sys.IoError { .. } => false }
                         if ok { created_dirs += 1u64 }
@@ -433,11 +407,11 @@ pub fn exec_create_project_structure(
         }
     }
     if args.get_view("files") is .Some(fv) {
-        let arr = fv.to_owned()
+        let arr = fv
         if arr.is_array() {
             for i in 0u64..arr.len() {
                 if arr.at_view(i) is .Some(iv) {
-                    let obj = iv.to_owned()
+                    let obj = iv
                     let p_opt: Option<str> = match bloodbath.client.json_field_str(obj, "path") {
                         .Some(p) => .Some(p),
                         .None => bloodbath.client.json_field_str(obj, "file_path"),

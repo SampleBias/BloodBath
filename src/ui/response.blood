@@ -1,110 +1,101 @@
-/// Streaming response display with boxed red Thinking panel and Ctrl+O reasoning archive.
+/// Streaming responses with a boxed thinking panel and a /reasoning archive.
 namespace bloodbath.ui
 
-/// Stores the latest turn's full reasoning trace for Ctrl+O inspection in interactive mode.
+/// The UI that survives across tool rounds and retries. Headless runs have
+/// no terminal guard and skip display work and reasoning history entirely.
+pub struct SessionUI {
+    pub header: LaunchHeader = LaunchHeader {},
+    pub archive: ReasoningArchive = ReasoningArchive {},
+    pub silent: bool = false,
+}
+
 pub struct ReasoningArchive {
     pub last_reasoning: str = "",
     pub last_model: str = "",
-    pub expanded: bool = false,
 }
 
-pub fn ReasoningArchive.new() -> ReasoningArchive {
-    ReasoningArchive {}
-}
-
-pub fn ReasoningArchive.record(mut a: ReasoningArchive, model: str, reasoning: str) {
-    if !reasoning.trim().is_empty() {
-        a.last_reasoning = reasoning.clone()
+pub fn ReasoningArchive.record(mut a: ReasoningArchive, model: str, move reasoning: str) {
+    if !reasoning.trim_view().is_empty() {
+        a.last_reasoning = reasoning
         a.last_model = model.clone()
     }
 }
 
 pub fn ReasoningArchive.display_panel(a: ReasoningArchive) needs { std.sys.Env, std.sys.Stdio } {
-    if a.last_reasoning.trim().is_empty() {
+    if a.last_reasoning.is_empty() {
         print_info("No reasoning captured from the previous turn.")
         return
     }
-    write_out_quiet("\n${red_deep("╭─ Reasoning (${a.last_model}) ─────────────────────────────────╮")}\n")
-    for line in a.last_reasoning.lines() {
-        write_out_quiet("${red_deep("│ ")}${red_dim(line)}\n")
+    write_out_quiet("\n${border("╭─ ")}${strong("Reasoning")} ${muted(a.last_model)}\n")
+    let prefix = border("│ ")
+    for line in a.last_reasoning.lines_views() {
+        write_out_quiet("${prefix}${muted(line)}\n")
     }
-    write_out_quiet("${red_deep("╰────────────────────────────────────────────────────────╯")}\n\n")
+    write_out_quiet("${border("╰────────────────────────────────────────────────────────")}\n\n")
 }
 
-/// Live streaming display for a single assistant response turn (boxed thinking + red Markdown answer).
 pub struct ResponseDisplay {
     pub thinking_open: bool = false,
     pub answer_started: bool = false,
     pub show_thinking: bool = true,
     pub silent: bool = false,
     pub md: MarkdownStream = MarkdownStream {},
-    pub thinking_buf: str = "",
 }
 
-pub fn ResponseDisplay.new(show_thinking: bool, silent: bool = false) -> ResponseDisplay {
-    ResponseDisplay {
-        show_thinking,
-        silent,
-        md: MarkdownStream.new(),
-    }
+pub fn ResponseDisplay.new(silent: bool = false) -> ResponseDisplay needs { std.sys.Env, std.sys.Stdio } {
+    if silent { ResponseDisplay { silent: true } } else { ResponseDisplay { md: MarkdownStream.new() } }
 }
 
 pub fn ResponseDisplay.on_thinking(mut d: ResponseDisplay, delta: str) needs { std.sys.Env, std.sys.Stdio } {
-    if delta.is_empty() {
+    // The client already assembles the reasoning archive, including in headless mode.
+    if d.silent || !d.show_thinking || delta.is_empty() {
         return
     }
-    d.thinking_buf.push(delta)
-    if d.silent || !d.show_thinking {
-        return
-    }
+    let out: str = ""
     if !d.thinking_open {
         d.thinking_open = true
-        write_out_quiet("\n${red_deep("╭─ Thinking ─────────────────────────────────────────────")}\n${red_deep("│ ")}")
+        out.push("\n${border("╭─ ")}${strong("Thinking")}${border(" ────────────────────────────────────────────")}\n${border("│ ")}")
     }
-    let i: u64 = 0u64
-    while i < delta.len() {
-        let b = delta.byte(i)
-        if b == '\n' {
-            write_out_quiet("\n${red_deep("│ ")}")
-            i += 1u64
-        } else if b == '\r' {
-            i += 1u64
-        } else {
-            let dec = std.text.decode_char(delta, i)
-            let ch = delta[i..(i + dec.len)].clone()
-            write_out_quiet(red_dim(ch))
-            i += dec.len
+    let start = 0u64
+    let bytes: [u8] = delta
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' || bytes[i] == '\r' {
+            if i > start { append_styled(mut out, ESC_MUTED, delta[start..i], d.md.colored) }
+            if bytes[i] == '\n' {
+                out.push("\n")
+                append_styled(mut out, ESC_BORDER, "│ ", d.md.colored)
+            }
+            start = i + 1u64
         }
     }
+    if start < delta.len() {
+        append_styled(mut out, ESC_MUTED, delta[start..delta.len()], d.md.colored)
+    }
+    write_out_quiet(out)
 }
 
-pub fn ResponseDisplay.close_thinking_if_open(mut d: ResponseDisplay) needs { std.sys.Env, std.sys.Stdio } {
+priv fn ResponseDisplay.close_thinking_if_open(mut d: ResponseDisplay) needs { std.sys.Env, std.sys.Stdio } {
     if d.thinking_open {
         d.thinking_open = false
-        if !d.silent {
-            write_out_quiet("\n${red_deep("╰────────────────────────────────────────────────────────")}\n")
-        }
+        write_out_quiet("\n${border("╰────────────────────────────────────────────────────────")}\n")
     }
 }
 
 pub fn ResponseDisplay.on_content(mut d: ResponseDisplay, delta: str) needs { std.sys.Env, std.sys.Stdio } {
-    if delta.is_empty() {
+    if d.silent || delta.is_empty() {
         return
     }
     d.close_thinking_if_open()
-    if d.silent {
-        return
-    }
     if !d.answer_started {
         d.answer_started = true
-        write_out_quiet("\n${red_bright("BloodBath> ")}\n")
+        write_out_quiet("\n${accent("Blood Bath")}${border(" ›")}\n")
     }
     d.md.push_chunk(delta)
 }
 
 pub fn ResponseDisplay.finish(mut d: ResponseDisplay) needs { std.sys.Env, std.sys.Stdio } {
-    d.close_thinking_if_open()
     if !d.silent {
+        d.close_thinking_if_open()
         d.md.finish()
         if d.answer_started {
             write_out_quiet("\n")
@@ -113,16 +104,16 @@ pub fn ResponseDisplay.finish(mut d: ResponseDisplay) needs { std.sys.Env, std.s
 }
 
 pub fn print_tool_call_badge(name: str, args_preview: str) needs { std.sys.Env, std.sys.Stdio } {
-    let clean = args_preview.trim().replace("\n", " ")
+    let clean = args_preview.trim_view()
     let short = if clean.len() > 96u64 {
         let cut = clean.floor_char_boundary(96u64)
         "${clean[0u64..cut]}..."
     } else {
-        clean
+        clean.to_owned()
     }
-    write_out_quiet("${red_deep("  ▸ ")}${red_crimson_bold(name)} ${red_dim(short)}\n")
+    write_out_quiet("  ${accent("▸")} ${strong(name)} ${muted(short.replace("\n", " "))}\n")
 }
 
 pub fn print_route_status(line: str) needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("${red_dim("  [route] ${line}")}\n")
+    write_out_quiet("  ${accent("route")} ${muted(line)}\n")
 }

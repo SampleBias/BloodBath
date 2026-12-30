@@ -1,107 +1,67 @@
-/// All-red visual theme, launch banner, and terminal formatting helpers for Blood Bath.
+/// Terminal typography and status messages shared by the REPL and CLI.
 namespace bloodbath.ui
 
 pub const VERSION: str = "0.1.0"
-pub const TAGLINE: str = "A coding harness bathed in Blood"
+pub const TAGLINE: str = "a coding harness bathed in Blood"
 
-/// Exact dripping-letter ASCII launch logo for Blood Bath.
-pub const BANNER: str = r#" ,---.   ,-.    .---.   .---.  ,'|"\     ,---.     .--.  _______ .-. .-. 
- | .-.\  | |   / .-. ) / .-. ) | |\ \    | .-.\   / /\ \|__   __|| | | | 
- | |-' \ | |   | | |(_)| | |(_)| | \ \   | |-' \ / /__\ \ )| |   | `-' | 
- | |--. \| |   | | | | | | | | | |  \ \  | |--. \|  __  |(_) |   | .-. | 
- | |`-' /| `--.\ `-' / \ `-' / /(|`-' /  | |`-' /| |  |)|  | |   | | |)| 
- /( `--' |( __.')---'   )---' (__)`--'   /( `--' |_|  (_)  `-'   /(  (_) 
-(__)     (_)   (_)     (_)              (__)                    (__)     "#
-
-// All-red ANSI SGR palette: every styled surface uses red tones exclusively.
+// Red marks actions and identity. Keep prose white and secondary text grey.
 pub const ESC_RESET: str = "\x1b[0m"
-pub const ESC_RED_BRIGHT: str = "\x1b[1;38;2;255;42;42m"
-pub const ESC_RED_CRIMSON: str = "\x1b[38;2;220;20;60m"
-pub const ESC_RED_CRIMSON_BOLD: str = "\x1b[1;38;2;220;20;60m"
-pub const ESC_RED_BLOOD: str = "\x1b[38;2;185;28;28m"
-pub const ESC_RED_DEEP: str = "\x1b[38;2;139;0;0m"
-pub const ESC_RED_DIM: str = "\x1b[2;38;2;175;34;34m"
-pub const ESC_RED_WARN: str = "\x1b[1;38;2;255;92;92m"
-pub const ESC_RED_ERROR: str = "\x1b[1;38;2;255;0;0m"
-pub const ESC_RED_ITALIC: str = "\x1b[3;38;2;220;50;50m"
-pub const ESC_RED_UNDERLINE: str = "\x1b[4;38;2;240;64;64m"
-pub const ESC_RED_CODE: str = "\x1b[38;2;255;107;107m"
+pub const ESC_ACCENT: str = "\x1b[1;38;2;255;72;82m"
+pub const ESC_TEXT: str = "\x1b[38;2;240;240;240m"
+pub const ESC_STRONG: str = "\x1b[1;38;2;255;255;255m"
+pub const ESC_MUTED: str = "\x1b[38;2;173;173;173m"
+pub const ESC_BORDER: str = "\x1b[38;2;115;115;115m"
+pub const ESC_CODE: str = "\x1b[38;2;255;119;126m"
 
-pub fn color_enabled() -> bool needs { std.sys.Env } {
+pub fn color_enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
     if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() {
         return false
     }
     if std.sys.Env.var("TERM") is .Some(term) {
         let low = std.text.ascii_lower_str(term)
-        if low == "dumb" {
-            return false
-        }
+        return low != "dumb" && low != "emacs" && low != "cons25"
     }
     true
 }
 
-pub fn interactive_terminal() -> bool needs { std.sys.Env, std.sys.Stdio } {
-    if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
-        return false
+/// Only the UI emits control sequences. Strip any supplied by a shell or provider.
+pub fn append_styled(mut out: str, code: str, text: str, enabled: bool) {
+    if enabled { out.push(code) }
+    if text.contains("\x1b") {
+        out.push(strip_ansi(text))
+    } else {
+        out.push(text)
     }
-    if std.sys.Env.var("TERM") is .Some(term) {
-        let low = std.text.ascii_lower_str(term)
-        if low == "dumb" || low == "emacs" || low == "cons25" {
-            return false
-        }
-    }
-    true
+    if enabled { out.push(ESC_RESET) }
 }
 
-pub fn paint(code: str, text: str) -> str needs { std.sys.Env } {
-    if !color_enabled() {
-        return text.clone()
-    }
-    "${code}${text}${ESC_RESET}"
+pub fn paint(code: str, text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let out = std.text.with_capacity(code.len() + text.len() + ESC_RESET.len())
+    append_styled(mut out, code, text, color_enabled())
+    out
 }
 
-pub fn red_bright(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_BRIGHT, text)
+pub fn accent(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_ACCENT, text)
 }
 
-pub fn red_crimson(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_CRIMSON, text)
+pub fn primary(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_TEXT, text)
 }
 
-pub fn red_crimson_bold(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_CRIMSON_BOLD, text)
+pub fn strong(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_STRONG, text)
 }
 
-pub fn red_blood(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_BLOOD, text)
+pub fn muted(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_MUTED, text)
 }
 
-pub fn red_deep(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_DEEP, text)
-}
-
-pub fn red_dim(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_DIM, text)
-}
-
-pub fn red_warn(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_WARN, text)
-}
-
-pub fn red_error(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_ERROR, text)
-}
-
-pub fn red_italic(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_ITALIC, text)
-}
-
-pub fn red_underline(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_UNDERLINE, text)
-}
-
-pub fn red_code(text: str) -> str needs { std.sys.Env } {
-    paint(ESC_RED_CODE, text)
+pub fn border(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    paint(ESC_BORDER, text)
 }
 
 /// Write a string to stdout, tolerating a closed output pipe so headless runs never abort.
@@ -113,87 +73,51 @@ pub fn write_out_quiet(text: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Write a line in red to stdout.
-pub fn println_red(text: str) needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("${red_crimson(text)}\n")
-}
-
-/// Write an already-styled line to stdout.
-pub fn println_styled(text: str) needs { std.sys.Stdio } {
-    write_out_quiet("${text}\n")
+pub fn print_text(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${primary(text)}\n")
 }
 
 pub fn repeat_str(unit: str, count: u64) -> str {
-    let out: str = ""
+    let out = std.text.with_capacity(unit.len() * count)
     for _ in 0u64..count {
         out.push(unit)
     }
     out
 }
 
-pub fn banner_width() -> u64 {
-    let max_w: u64 = 0u64
-    for line in BANNER.lines() {
-        if line.len() > max_w {
-            max_w = line.len()
-        }
-    }
-    max_w
-}
-
-/// Display the Blood Bath launch banner in dripping red letters.
-pub fn display_banner() needs { std.sys.Env, std.sys.Stdio } {
-    let width = banner_width()
-    let rule = repeat_str("─", width)
-    write_out_quiet("\n${red_bright(BANNER)}\n\n")
-    println_styled(red_crimson(TAGLINE))
-    println_styled(red_dim("version ${VERSION}"))
-    println_styled(red_deep(rule))
-}
-
 pub fn display_mode_header() needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("\n${red_bright("Agent Mode Active")}\n")
-    println_styled(red_blood("Commands: 'exit' to quit, '!' for shell mode, '!<cmd>' for single command"))
+    let sep = border("  ·  ")
+    let keys = "${primary("/menu")}${sep}${primary("/help")}${sep}${primary("!")} ${muted("shell")}${sep}${primary("exit")}"
+    write_out_quiet("\n  ${accent("●")} ${strong("Agent mode")}    ${keys}\n")
 }
 
 pub fn display_cwd(display_path: str) needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("${red_blood("Current directory:")} ${red_crimson_bold(display_path)}\n\n")
+    write_out_quiet("  ${muted("Working in")} ${primary(display_path)}\n\n")
 }
 
 pub fn print_warning(msg: str) needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("${red_warn("Warning: ${msg}")}\n")
+    write_out_quiet("${accent("Warning")} ${primary(msg)}\n")
 }
 
 pub fn print_error(msg: str) needs { std.sys.Env, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${red_error("Error")}${red_blood(": ")}${red_crimson(msg)}")
-}
-
-pub fn print_success(msg: str) needs { std.sys.Env, std.sys.Stdio } {
-    println_styled("${red_bright("OK")}${red_blood(": ")}${red_crimson(msg)}")
-}
-
-pub fn print_info(msg: str) needs { std.sys.Env, std.sys.Stdio } {
-    println_styled(red_dim(msg))
-}
-
-pub fn print_tool_execution(count: u64) needs { std.sys.Env, std.sys.Stdio } {
-    write_out_quiet("\n${red_warn("Executing ${count} tool(s)...")}\n")
-}
-
-pub fn print_tool_call(name: str) needs { std.sys.Env, std.sys.Stdio } {
-    println_styled("  ${red_dim("→")} ${red_crimson(name)}")
-}
-
-pub fn print_tool_result(name: str, success: bool) needs { std.sys.Env, std.sys.Stdio } {
-    if success {
-        println_styled("  ${red_bright("✓")} ${red_crimson(name)} ${red_dim("done")}")
+    if std.sys.Stdio.is_tty(2i32) {
+        std.sys.Stdio.eprintln("${accent("Error")} ${primary(msg)}")
     } else {
-        println_styled("  ${red_error("✗")} ${red_crimson(name)} ${red_dim("failed")}")
+        std.sys.Stdio.eprintln("Error: ${msg}")
     }
 }
 
-pub fn clear_screen() needs { std.sys.Stdio } {
-    write_out_quiet("\x1b[2J\x1b[H")
+pub fn print_success(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${accent("✓")} ${primary(msg)}\n")
+}
+
+pub fn print_info(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${muted(msg)}\n")
+}
+
+pub fn print_tool_execution(count: u64) needs { std.sys.Env, std.sys.Stdio } {
+    let label = if count == 1u64 { "tool" } else { "tools" }
+    write_out_quiet("\n${strong("Running ${count} ${label}")}\n")
 }
 
 pub fn format_tokens_short(n: u64) -> str {

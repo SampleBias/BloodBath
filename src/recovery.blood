@@ -45,7 +45,7 @@ pub fn decide_recovery(
             if attempt < 2u32 {
                 return .RetryAfterWait { secs: (attempt.to_u64() + 1u64) * 3u64 }
             }
-            if tiers is .Some(t) {
+            if attempt == 2u32 && tiers is .Some(t) {
                 if bloodbath.client.replacement_for_failure(t, fallback_model, current_model, "server error") is .Some(rep) {
                     return .SwitchModel { choice: rep }
                 }

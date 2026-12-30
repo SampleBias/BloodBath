@@ -1,0 +1,54 @@
+/// Offline benchmarks for local work on each turn. Fixture setup is untimed.
+namespace bloodbath
+
+priv fn sample_conversation() -> Conversation {
+    let conv = Conversation.new("system")
+    let text = bloodbath.ui.repeat_str("pub fn answer() -> u32 { 123u32 }\n", 120u64)
+    for i in 0u64..120u64 {
+        conv.push_message(bloodbath.client.Message { role: "user", content: .Some("prompt ${i}") })
+        conv.push_message(bloodbath.client.Message { role: "assistant", content: .Some("reply ${i}\n${text}") })
+    }
+    conv
+}
+
+pub fn bench_request_window(mut b: std.perf.Bencher) -> u64 {
+    let conv = sample_conversation()
+    let total = 0u64
+    while b.step() {
+        let win = conv.build_request_messages(36_000u32, 4u64)
+        total += win.estimated_tokens.to_u64().black_box()
+    }
+    total
+}
+
+pub fn bench_encode_request(mut b: std.perf.Bencher) -> u64 {
+    let client = bloodbath.client.LlmClient.new("test", "https://api.groq.com", "openai/gpt-oss-120b", bloodbath.client.RequestTuning {})
+    let tools: Option<Vec<bloodbath.client.Tool>> = .Some(bloodbath.tools.get_tools_for_role(.Implementer))
+    let win = sample_conversation().build_request_messages(36_000u32, 4u64)
+    let total = 0u64
+    while b.step() {
+        let body = bloodbath.client.build_chat_request_body(client, win.messages, tools, true)
+        total += body.len().black_box()
+    }
+    total
+}
+
+pub fn bench_decode_chunk(mut b: std.perf.Bencher) -> u64 {
+    let raw = r#"{"id":"id","choices":[{"index":0,"delta":{"role":"assistant","content":"More content to be printed now","reasoning_content":"Step 1","tool_calls":[{"index":2,"id":"tc_1","function":{"name":"read_file","arguments":"{}"}}]}}]}"#
+    let total = 0u64
+    while b.step() {
+        let chunk = bloodbath.client.parse_stream_chunk(raw) catch { std.json.Bad { .. } => return 0u64 }
+        total += chunk.choices.len().black_box()
+    }
+    total
+}
+
+pub fn bench_numbered_range(mut b: std.perf.Bencher) -> u64 {
+    let file = bloodbath.ui.repeat_str("a sample long enough to pass twenty-three bytes.\n", 10_000u64)
+    let total = 0u64
+    while b.step() {
+        let excerpt = bloodbath.tools.format_numbered_lines(file, .Some(5_000u64), .Some(5_049u64))
+        total += excerpt.len().black_box()
+    }
+    total
+}

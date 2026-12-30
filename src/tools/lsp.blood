@@ -124,7 +124,7 @@ pub fn exec_blood_lsp_query(
 
     if cfg.blood_lsp_enabled {
         let lsp_root = cfg.blood_lsp_root ?? ctx.root.clone()
-        if try_live_blood_lsp(cfg.blood_lsp_command, lsp_root, ctx, op, file_path_opt.clone(), line, col, query) is .Some(ans) {
+        if try_live_blood_lsp(cfg.blood_lsp_command, lsp_root, ctx, op, file_path_opt, line, col, query) is .Some(ans) {
             return store.bound_output("blood_lsp_${op}", ans)
         }
     }

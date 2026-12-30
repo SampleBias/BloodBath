@@ -62,12 +62,11 @@ pub fn run_turn(
     mut cfg: Config,
     mut conv: Conversation,
     mut executor: bloodbath.tools.ToolExecutor,
-    mut reasoning_archive: bloodbath.ui.ReasoningArchive,
+    mut ui: bloodbath.ui.SessionUI,
     metrics: MetricsRecorder,
     user_input: str,
     pin_message: bool,
-    silent_ui: bool,
-) -> TurnOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } {
+) -> TurnOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
     let timer = std.time.Timer.start()
     let .Some((api_key, base_url, default_model)) = cfg.effective_chat_params() else {
         return TurnOutcome {
@@ -86,9 +85,9 @@ pub fn run_turn(
     let active_model = default_model.clone()
     let tiers_opt = cfg.active_jev_tiers()
     if tiers_opt is .Some(tiers) && executor.role is .Implementer {
-        let route = bloodbath.client.select_route(user_input, tiers, default_model, cfg.openrouter_api_key.clone())
+        let route = bloodbath.client.select_route(user_input, tiers, default_model, cfg.openrouter_api_key)
         active_model = route.model.clone()
-        if !silent_ui {
+        if !ui.silent {
             bloodbath.ui.print_route_status(route.status_line())
         }
         metrics.record_event("route", active_model, 0u32, 0u32, 0u32, 0u32, 0u64, route.status_line())
@@ -103,12 +102,11 @@ pub fn run_turn(
     }
     let user_msg = bloodbath.client.Message { role: "user", content: .Some(full_user_text) }
     if pin_message {
-        conv.push_pinned_message(user_msg)
+        conv.push_pinned_message(move user_msg)
     } else {
-        conv.push_message(user_msg)
+        conv.push_message(move user_msg)
     }
 
-    let tools = bloodbath.tools.get_tools_for_role(executor.role)
     let client = bloodbath.client.LlmClient.new(api_key, base_url, active_model, cfg.request_tuning())
     let fallback_model = if cfg.llm_provider is .Groq { cfg.groq_rate_limit_fallback_model.clone() } else { default_model.clone() }
 
@@ -131,21 +129,24 @@ pub fn run_turn(
         let stream_res_opt: Option<bloodbath.client.StreamTurnResult> = .None
 
         loop {
-            let display = bloodbath.ui.ResponseDisplay.new(true, silent_ui)
+            let display = bloodbath.ui.ResponseDisplay.new(ui.silent)
             let res_try: Option<bloodbath.client.StreamTurnResult> = try {
                 let r = client.send_chat_stream(
-                    win.messages.clone(),
-                    .Some(tools.clone()),
+                    win.messages,
+                    executor.advertised_tools(),
                     { chunk =>
-                        for ch in chunk.choices {
-                            if ch.delta.reasoning_content is .Some(rc) {
-                                display.on_thinking(rc)
-                            }
-                            for rs in ch.delta.reasoning_summaries {
-                                display.on_thinking("${rs}\n")
-                            }
-                            if ch.delta.content is .Some(ct) {
-                                display.on_content(ct)
+                        if !ui.silent {
+                            ui.header.refresh(true)
+                            for ch in chunk.choices {
+                                if ch.delta.reasoning_content is .Some(rc) {
+                                    display.on_thinking(rc)
+                                }
+                                for rs in ch.delta.reasoning_summaries {
+                                    display.on_thinking("${rs}\n")
+                                }
+                                if ch.delta.content is .Some(ct) {
+                                    display.on_content(ct)
+                                }
                             }
                         }
                     },
@@ -158,7 +159,7 @@ pub fn run_turn(
                     let action = decide_recovery(err, attempt, client.model, fallback_model, cfg.retry_context_token_budget, tiers_opt)
                     match action {
                         .RetryAfterWait { secs } => {
-                            if !silent_ui {
+                            if !ui.silent {
                                 bloodbath.ui.print_warning("Transient error (${err.message()}); retrying in ${secs}s...")
                             }
                             std.sys.Clock.sleep(std.time.seconds(secs.to_i64()))
@@ -166,7 +167,7 @@ pub fn run_turn(
                             continue
                         }
                         .SwitchModel { choice } => {
-                            if !silent_ui {
+                            if !ui.silent {
                                 bloodbath.ui.print_warning("Rerouting to ${choice.model} (${choice.status_line()})")
                             }
                             client.model = choice.model.clone()
@@ -174,7 +175,7 @@ pub fn run_turn(
                             continue
                         }
                         .CompactAndRetry { target_budget } => {
-                            if !silent_ui {
+                            if !ui.silent {
                                 bloodbath.ui.print_warning("Context limit reached; compacting conversation...")
                             }
                             let _arch: bool = try { archive_messages_jsonl(cfg.messages_dir, metrics.session_id, conv.messages)?; true } catch { std.sys.IoError { .. } => false }
@@ -217,15 +218,15 @@ pub fn run_turn(
             total_comp_toks += u.completion_tokens ?? 0u32
             total_cached_toks += u.cached_tokens()
         }
-        if !res.reasoning.trim().is_empty() {
-            reasoning_archive.record(client.model, res.reasoning)
+        if !ui.silent {
+            ui.archive.record(client.model, std.mem.take(mut res.reasoning))
         }
-        if !res.content.trim().is_empty() {
+        if !res.content.trim_view().is_empty() {
             last_text = res.content.clone()
         }
 
         // Record assistant message in conversation history.
-        let assist_content: Option<str> = if res.content.is_empty() { .None } else { .Some(res.content.clone()) }
+        let assist_content: Option<str> = if res.content.is_empty() { .None } else { .Some(std.mem.take(mut res.content)) }
         let assist_tools: Option<Vec<bloodbath.client.ToolCall>> = if res.tool_calls.is_empty() { .None } else { .Some(res.tool_calls.clone()) }
         conv.push_message(bloodbath.client.Message {
             role: "assistant",
@@ -261,11 +262,11 @@ pub fn run_turn(
         }
 
         // Execute every tool call requested in this round.
-        if !silent_ui {
+        if !ui.silent {
             bloodbath.ui.print_tool_execution(res.tool_calls.len())
         }
         for tc in res.tool_calls {
-            if !silent_ui {
+            if !ui.silent {
                 bloodbath.ui.print_tool_call_badge(tc.function.name, tc.function.arguments)
             }
             let review_ctx = executor.ctx.clone()
@@ -309,16 +310,15 @@ pub fn run_ut_lifecycle(
     mut cfg: Config,
     mut conv: Conversation,
     mut executor: bloodbath.tools.ToolExecutor,
-    mut reasoning_archive: bloodbath.ui.ReasoningArchive,
+    mut ui: bloodbath.ui.SessionUI,
     metrics: MetricsRecorder,
     task: str,
-    silent_ui: bool,
-) -> (TurnOutcome, GatesReport, QcAssessment) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } {
+) -> (TurnOutcome, GatesReport, QcAssessment) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
     let snap = capture_git_snapshot(executor.ctx)
-    if !silent_ui {
+    if !ui.silent {
         bloodbath.ui.print_info("[UT] Phase 1: Implementing task...")
     }
-    let outcome = run_turn(mut cfg, mut conv, mut executor, mut reasoning_archive, metrics, task, true, silent_ui)
+    let outcome = run_turn(mut cfg, mut conv, mut executor, mut ui, metrics, task, true)
     if outcome.error is .Some(err_msg) {
         let empty_gates = GatesReport { outcomes: [], all_passed: false }
         let blocked = QcAssessment {
@@ -336,11 +336,11 @@ pub fn run_ut_lifecycle(
     let pass: u32 = 0u32
     while !gates.all_passed && pass < GATE_PASSES {
         pass += 1u32
-        if !silent_ui {
+        if !ui.silent {
             bloodbath.ui.print_warning("[UT] Blood gates failed; running repair pass ${pass}/${GATE_PASSES}...")
         }
         let repair_prompt = "The Blood quality gates failed. Fix all issues below and re-verify:\n\n${format_gates_report(gates)}"
-        let repair_out = run_turn(mut cfg, mut conv, mut executor, mut reasoning_archive, metrics, repair_prompt, false, silent_ui)
+        let repair_out = run_turn(mut cfg, mut conv, mut executor, mut ui, metrics, repair_prompt, false)
         outcome.rounds += repair_out.rounds
         outcome.prompt_tokens += repair_out.prompt_tokens
         outcome.completion_tokens += repair_out.completion_tokens
@@ -369,20 +369,20 @@ pub fn run_ut_lifecycle(
     }
 
     // Phase 3: Independent read-only verifier subprocess.
-    if !silent_ui {
+    if !ui.silent {
         bloodbath.ui.print_info("[UT] Phase 3: Running independent read-only Verifier...")
     }
-    let diff = diff_since_snapshot(executor.ctx, snap.clone())
-    let qc = run_verifier_subprocess(executor.ctx, .Some(outcome.model_used.clone()), task, diff, gates.clone(), "")
+    let diff = diff_since_snapshot(executor.ctx, snap)
+    let qc = run_verifier_subprocess(executor.ctx, .Some(outcome.model_used.clone()), task, diff, gates, "")
     metrics.record_event("ut_verify", outcome.model_used, 1u32, 0u32, 0u32, 0u32, 0u64, "${qc.verdict.as_str()}:${qc.score}")
 
     // Phase 4: One verifier-driven repair pass if rejected with concrete findings.
     if qc.verdict is .Reject && !qc.findings.is_empty() {
-        if !silent_ui {
+        if !ui.silent {
             bloodbath.ui.print_warning("[UT] Verifier rejected (${qc.score}/100); running targeted repair pass...")
         }
         let fix_prompt = "Independent Verifier rejected your change:\n\n${format_assessment(qc)}\n\nFix every finding, verify with Blood gates, and summarize the fixes."
-        let fix_out = run_turn(mut cfg, mut conv, mut executor, mut reasoning_archive, metrics, fix_prompt, false, silent_ui)
+        let fix_out = run_turn(mut cfg, mut conv, mut executor, mut ui, metrics, fix_prompt, false)
         outcome.rounds += fix_out.rounds
         outcome.prompt_tokens += fix_out.prompt_tokens
         outcome.completion_tokens += fix_out.completion_tokens
@@ -394,7 +394,7 @@ pub fn run_ut_lifecycle(
         gates = run_blood_gates(executor.ctx)
         if gates.all_passed {
             let diff2 = diff_since_snapshot(executor.ctx, snap)
-            qc = run_verifier_subprocess(executor.ctx, .Some(outcome.model_used.clone()), task, diff2, gates.clone(), "Re-verify all previous findings were fixed cleanly.")
+            qc = run_verifier_subprocess(executor.ctx, .Some(outcome.model_used.clone()), task, diff2, gates, "Re-verify all previous findings were fixed cleanly.")
         } else {
             qc = QcAssessment {
                 verdict: .Reject,
@@ -406,15 +406,15 @@ pub fn run_ut_lifecycle(
         }
     }
 
-    if !silent_ui {
-        bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_bright(format_assessment(qc))}\n\n")
+    if !ui.silent {
+        bloodbath.ui.write_out_quiet("\n${bloodbath.ui.primary(format_assessment(qc))}\n\n")
     }
     metrics.record_event("ut_lifecycle", outcome.model_used, outcome.rounds, outcome.prompt_tokens, outcome.completion_tokens, outcome.cached_tokens, outcome.elapsed_ms, "${qc.verdict.as_str()}:${qc.score}")
     (outcome, gates, qc)
 }
 
 /// Execute `bloodbath run ...` non-interactively and return the contract exit code (0/1/2/3).
-pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, http.Client } {
+pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, http.Client } {
     let task: str = match args.task {
         .Some(t) => t,
         .None => bloodbath.ui.read_all_stdin(),
@@ -452,13 +452,13 @@ pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     }
     let skills = SkillCatalog.discover(ctx.root, cfg.data_dir)
     let sys_prompt = build_system_prompt(ctx, args.role, mem_opt, skills, true)
-    let conv = Conversation.new(sys_prompt)
+    let conv = Conversation.new(move sys_prompt)
     let executor = bloodbath.tools.ToolExecutor.new(ctx, cfg, args.role, mem_opt)
-    let archive = bloodbath.ui.ReasoningArchive.new()
+    let ui = bloodbath.ui.SessionUI { silent: true }
     let metrics = MetricsRecorder.new(cfg.metrics_file, session_id)
 
     let report: RunReport = if args.ut {
-        let (out, gates, qc) = run_ut_lifecycle(mut cfg, mut conv, mut executor, mut archive, metrics, task_trimmed, true)
+        let (out, gates, qc) = run_ut_lifecycle(mut cfg, mut conv, mut executor, mut ui, metrics, task_trimmed)
         let (status, exit_code): (str, u8) = match qc.verdict {
             .Accept => ("accepted", EXIT_OK),
             .Reject => ("rejected", EXIT_ERROR_OR_REJECTED),
@@ -483,7 +483,7 @@ pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             qc: .Some(qc),
         }
     } else {
-        let out = run_turn(mut cfg, mut conv, mut executor, mut archive, metrics, task_trimmed, true, true)
+        let out = run_turn(mut cfg, mut conv, mut executor, mut ui, metrics, task_trimmed, true)
         let ok = out.error.is_none()
         RunReport {
             task: task_trimmed.clone(),

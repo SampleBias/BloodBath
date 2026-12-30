@@ -60,7 +60,7 @@ pub fn RunReport.to_json(r: RunReport) -> std.json.Value {
         }
         let gro = std.json.object()
         gro.push("all_passed", bloodbath.client.json_bool_val(gr.all_passed))
-        gro.push("outcomes", bloodbath.client.json_list(g_vals))
+        gro.push("outcomes", bloodbath.client.json_list(move g_vals))
         o.push("gates", gro.finish())
     }
     if r.qc is .Some(qa) {
@@ -78,7 +78,7 @@ pub fn RunReport.to_json(r: RunReport) -> std.json.Value {
         qo.push("score", std.json.Value.from_i64(qa.score.to_i64()))
         qo.push("reason", bloodbath.client.json_str_val(qa.reason))
         qo.push("summary", bloodbath.client.json_str_val(qa.summary))
-        qo.push("findings", bloodbath.client.json_list(f_vals))
+        qo.push("findings", bloodbath.client.json_list(move f_vals))
         o.push("qc", qo.finish())
     }
     o.finish()

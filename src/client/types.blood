@@ -181,95 +181,75 @@ pub fn json_bool_val(b: bool) -> std.json.Value {
     std.json.Value.Bool { value: b }
 }
 
-pub fn tool_call_to_json(tc: ToolCall) -> std.json.Value {
-    let fn_obj = std.json.object()
-    fn_obj.push("name", json_str_val(tc.function.name))
-    fn_obj.push("arguments", json_str_val(tc.function.arguments))
-    let o = std.json.object()
-    o.push("id", json_str_val(tc.id))
-    o.push("type", json_str_val(tc.call_type))
-    o.push("function", fn_obj.finish())
-    o.finish()
-}
-
-pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
-    let raw: str = "["
-    let first: bool = true
-    for item in items {
-        if !first {
-            raw.push(",")
-        }
-        first = false
-        raw.push(item.encode())
+pub fn json_list(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.reserve(values.len())
+    for value in move values {
+        items.push(move value)
     }
-    raw.push("]")
-    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+    .List { items }
 }
 
-pub fn json_str_list(items: Vec<str>) -> std.json.Value {
-    let vals: Vec<std.json.Value> = []
-    for item in items {
-        vals.push(json_str_val(item))
+pub fn json_str_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.reserve(values.len())
+    for value in values {
+        items.push(json_str_val(value))
     }
-    json_list(vals)
+    .List { items }
 }
 
-pub fn message_to_json(m: Message) -> std.json.Value {
-    let b = std.json.object()
-    b.push("role", json_str_val(m.role))
+/// Use the same wire format for the provider request and JSONL archives.
+/// Write directly from borrowed messages, including large tool responses.
+pub fn write_message(mut w: std.json.Writer, m: Message) {
+    w.begin_object()
+    w.field_str("role", m.role)
     if m.content is .Some(text) {
-        b.push("content", json_str_val(text))
+        w.field_str("content", text)
     }
-    if m.tool_calls is .Some(tcs) {
-        let vals: Vec<std.json.Value> = []
-        for tc in tcs {
-            vals.push(tool_call_to_json(tc))
+    if m.tool_calls is .Some(calls) {
+        w.key("tool_calls")
+        w.begin_array()
+        for tc in calls {
+            w.begin_object()
+            w.field_str("id", tc.id)
+            w.field_str("type", tc.call_type)
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", tc.function.name)
+            w.field_str("arguments", tc.function.arguments)
+            w.end_object()
+            w.end_object()
         }
-        b.push("tool_calls", json_list(vals))
+        w.end_array()
     }
     if m.tool_call_id is .Some(id) {
-        b.push("tool_call_id", json_str_val(id))
+        w.field_str("tool_call_id", id)
     }
-    b.finish()
-}
-
-pub fn tool_to_json(t: Tool) -> std.json.Value {
-    let fn_obj = std.json.object()
-    fn_obj.push("name", json_str_val(t.function.name))
-    fn_obj.push("description", json_str_val(t.function.description))
-    fn_obj.push("parameters", t.function.parameters.clone())
-    let o = std.json.object()
-    o.push("type", json_str_val(t.tool_type))
-    o.push("function", fn_obj.finish())
-    o.finish()
-}
-
-pub fn json_str(v: std.json.Value) -> Option<str> {
-    v.as_str()
+    w.end_object()
 }
 
 pub fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
     let .Some(field) = v.get_view(key) else { return .None }
-    field.to_owned().as_str()
+    field.as_str()
 }
 
 pub fn json_field_bool(v: std.json.Value, key: str) -> Option<bool> {
     let .Some(field) = v.get_view(key) else { return .None }
-    field.to_owned().as_bool()
+    field.as_bool()
 }
 
 pub fn json_field_u64(v: std.json.Value, key: str) -> Option<u64> {
     let .Some(field) = v.get_view(key) else { return .None }
-    field.to_owned().as_u64()
+    field.as_u64()
 }
 
 pub fn json_field_f64(v: std.json.Value, key: str) -> Option<f64> {
     let .Some(field) = v.get_view(key) else { return .None }
-    let owned = field.to_owned()
-    if owned.as_f64() is .Some(n) {
+    if field.as_f64() is .Some(n) {
         return .Some(n)
     }
-    if owned.as_str() is .Some(s) {
+    if field.as_str() is .Some(s) {
         let parsed = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .None }
         return .Some(parsed)
     }
@@ -290,7 +270,7 @@ pub fn parse_usage(v: std.json.Value) -> Option<Usage> {
         .None => .None,
     }
     let cached: Option<u32> = match v.get_view("prompt_tokens_details") {
-        .Some(details) => match json_field_u64(details.to_owned(), "cached_tokens") {
+        .Some(details) => match json_field_u64(details, "cached_tokens") {
             .Some(n) => .Some(n.to_u32()),
             .None => .None,
         }
@@ -311,26 +291,24 @@ pub fn parse_stream_chunk(raw: str) -> StreamChunk fails { std.json.Bad } {
     let root = std.json.Value.parse(raw)?
     let id = json_field_str(root, "id")
     let usage: Option<Usage> = match root.get_view("usage") {
-        .Some(u) => parse_usage(u.to_owned()),
+        .Some(u) => parse_usage(u),
         .None => match root.get_view("x_groq") {
-            .Some(xg) => match xg.to_owned().get_view("usage") {
-                .Some(u) => parse_usage(u.to_owned()),
+            .Some(xg) => match xg.get_view("usage") {
+                .Some(u) => parse_usage(u),
                 .None => .None,
             }
             .None => .None,
         }
     }
     let choices: Vec<StreamChoice> = []
-    if root.get_view("choices") is .Some(cv) {
-        let arr = cv.to_owned()
+    if root.get_view("choices") is .Some(arr) {
         if arr.is_array() {
             for i in 0u64..arr.len() {
-                if arr.at_view(i) is .Some(iv) {
-                    let item = iv.to_owned()
+                if arr.at_view(i) is .Some(item) {
                     let idx = json_field_u64(item, "index") ?? 0u64
                     let finish_reason = json_field_str(item, "finish_reason")
                     let delta = match item.get_view("delta") {
-                        .Some(dv) => parse_delta(dv.to_owned()),
+                        .Some(dv) => parse_delta(dv),
                         .None => Delta {},
                     }
                     choices.push(StreamChoice { index: idx, delta, finish_reason })
@@ -348,12 +326,10 @@ pub fn parse_delta(v: std.json.Value) -> Delta {
     let summaries: Vec<str> = []
     if json_field_str(v, "reasoning_summary") is .Some(s) {
         summaries.push(move s)
-    } else if v.get_view("reasoning_details") is .Some(dv) {
-        let arr = dv.to_owned()
+    } else if v.get_view("reasoning_details") is .Some(arr) {
         if arr.is_array() {
             for i in 0u64..arr.len() {
-                if arr.at_view(i) is .Some(iv) {
-                    let item = iv.to_owned()
+                if arr.at_view(i) is .Some(item) {
                     if json_field_str(item, "type") == .Some("reasoning.summary") {
                         if json_field_str(item, "summary") is .Some(s) {
                             summaries.push(move s)
@@ -364,18 +340,15 @@ pub fn parse_delta(v: std.json.Value) -> Delta {
         }
     }
     let tool_calls: Vec<ToolCallDelta> = []
-    if v.get_view("tool_calls") is .Some(tcv) {
-        let arr = tcv.to_owned()
+    if v.get_view("tool_calls") is .Some(arr) {
         if arr.is_array() {
             for i in 0u64..arr.len() {
-                if arr.at_view(i) is .Some(iv) {
-                    let item = iv.to_owned()
+                if arr.at_view(i) is .Some(item) {
                     let idx = json_field_u64(item, "index") ?? 0u64
                     let id = json_field_str(item, "id")
                     let call_type = json_field_str(item, "type")
                     let function: Option<FunctionDelta> = match item.get_view("function") {
-                        .Some(fv) => {
-                            let fo = fv.to_owned()
+                        .Some(fo) => {
                             .Some(FunctionDelta {
                                 name: json_field_str(fo, "name"),
                                 arguments: json_field_str(fo, "arguments"),

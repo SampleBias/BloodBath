@@ -12,31 +12,30 @@ pub struct Conversation {
     pub total_cached_tokens: u64 = 0u64,
 }
 
-pub fn Conversation.new(system_prompt: str) -> Conversation {
+pub fn Conversation.new(move system_prompt: str) -> Conversation {
     Conversation {
-        messages: [bloodbath.client.Message { role: "system", content: .Some(system_prompt.clone()) }],
+        messages: [bloodbath.client.Message { role: "system", content: .Some(system_prompt) }],
         request_floor: 1u64,
         pinned_indices: [],
     }
 }
 
-pub fn Conversation.push_message(mut c: Conversation, msg: bloodbath.client.Message) {
-    c.messages.push(msg.clone())
+pub fn Conversation.push_message(mut c: Conversation, move msg: bloodbath.client.Message) {
+    c.messages.push(move msg)
 }
 
-pub fn Conversation.push_pinned_message(mut c: Conversation, msg: bloodbath.client.Message) {
+pub fn Conversation.push_pinned_message(mut c: Conversation, move msg: bloodbath.client.Message) {
     let idx = c.messages.len()
-    c.messages.push(msg.clone())
-    if !c.pinned_indices.contains(idx) {
-        c.pinned_indices.push(idx)
-    }
+    c.messages.push(move msg)
+    // Newly appended positions are unique and ordered.
+    c.pinned_indices.push(idx)
 }
 
-pub fn Conversation.sync_system_prompt(mut c: Conversation, prompt: str) {
+pub fn Conversation.sync_system_prompt(mut c: Conversation, move prompt: str) {
     if c.messages.is_empty() {
-        c.messages.push(bloodbath.client.Message { role: "system", content: .Some(prompt.clone()) })
+        c.messages.push(bloodbath.client.Message { role: "system", content: .Some(prompt) })
     } else {
-        c.messages[0u64] = bloodbath.client.Message { role: "system", content: .Some(prompt.clone()) }
+        c.messages[0u64] = bloodbath.client.Message { role: "system", content: .Some(prompt) }
     }
 }
 
@@ -44,8 +43,7 @@ pub fn Conversation.clear_keeping_system(mut c: Conversation) {
     if c.messages.is_empty() {
         return
     }
-    let sys = c.messages[0u64].clone()
-    c.messages = [sys]
+    c.messages.truncate(1u64)
     c.request_floor = 1u64
     c.pinned_indices = []
     c.last_prompt_tokens = .None
@@ -123,8 +121,29 @@ pub struct RequestWindow {
     pub estimated_tokens: u32,
 }
 
-/// Build the exact request message slice for an LLM call while keeping the system prompt,
-/// pinned task messages, sticky `request_floor`, and complete assistant/tool call groups intact.
+priv fn request_tokens(msg: bloodbath.client.Message) -> u32 {
+    if msg.role == "tool" && msg.content is .Some(body) && body.len() > MAX_TOOL_MESSAGE_CHARS_IN_REQUEST {
+        return estimate_message_tokens(truncate_tool_message_for_request(msg))
+    }
+    estimate_message_tokens(msg)
+}
+
+/// Walk back over a tool batch and its assistant request as one indivisible group.
+priv fn group_start(messages: Vec<bloodbath.client.Message>, floor: u64, end: u64) -> u64 {
+    let start = end - 1u64
+    if messages[start].role == "tool" {
+        while start > floor && messages[start - 1u64].role == "tool" {
+            start -= 1u64
+        }
+        if start > floor && messages[start - 1u64].role == "assistant" && messages[start - 1u64].tool_calls.is_some() {
+            start -= 1u64
+        }
+    }
+    start
+}
+
+/// Budget borrowed messages from newest to oldest. Copy only the selected
+/// tail and any earlier pins, preserving their original order.
 pub fn Conversation.build_request_messages(
     c: Conversation,
     token_budget: u32,
@@ -133,79 +152,49 @@ pub fn Conversation.build_request_messages(
     if c.messages.is_empty() {
         return RequestWindow { messages: [], dropped_count: 0u64, next_floor: 1u64, estimated_tokens: 0u32 }
     }
-    let out: Vec<bloodbath.client.Message> = [c.messages[0u64].clone()]
-    let used_tokens = estimate_message_tokens(c.messages[0u64])
+    let n = c.messages.len()
+    let floor = std.num.clamp<u64>(c.request_floor, 1u64, n)
+    let used = estimate_message_tokens(c.messages[0u64])
 
-    // Include pinned messages that sit before the sticky request floor.
-    let floor = if c.request_floor < 1u64 { 1u64 } else if c.request_floor > c.messages.len() { c.messages.len() } else { c.request_floor }
-    for pin_idx in c.pinned_indices {
-        if pin_idx > 0u64 && pin_idx < floor && pin_idx < c.messages.len() {
-            let m = truncate_tool_message_for_request(c.messages[pin_idx])
-            used_tokens += estimate_message_tokens(m)
-            out.push(move m)
+    // Charge pins before choosing the tail. This also keeps them in the very
+    // first request that crosses their position, without double counting.
+    for p in c.pinned_indices {
+        if p > 0u64 && p < n { used += request_tokens(c.messages[p]) }
+    }
+    let pin = c.pinned_indices.len()
+    let next_floor = n
+    let kept = 0u64
+    while next_floor > floor {
+        let start = group_start(c.messages, floor, next_floor)
+        let cost = 0u32
+        for i in start..next_floor {
+            cost += request_tokens(c.messages[i])
+        }
+        while pin > 0u64 && c.pinned_indices[pin - 1u64] >= start {
+            pin -= 1u64
+            let p = c.pinned_indices[pin]
+            if p < next_floor { cost -= request_tokens(c.messages[p]) }
+        }
+        if kept >= preserve_recent && used + cost > token_budget { break }
+        used += cost
+        kept += 1u64
+        next_floor = start
+    }
+
+    let out: Vec<bloodbath.client.Message> = Vec.with_capacity(1u64 + c.pinned_indices.len() + n - next_floor)
+    out.push(c.messages[0u64].clone())
+    for p in c.pinned_indices {
+        if p > 0u64 && p < next_floor {
+            out.push(truncate_tool_message_for_request(c.messages[p]))
         }
     }
-
-    // Group messages from `floor..len` so tool results stay paired with their assistant tool_calls.
-    let groups: Vec<(u64, Vec<bloodbath.client.Message>, u32)> = []
-    let i: u64 = floor
-    while i < c.messages.len() {
-        let start = i
-        let m = truncate_tool_message_for_request(c.messages[i])
-        let grp: Vec<bloodbath.client.Message> = [m.clone()]
-        let grp_tokens = estimate_message_tokens(m)
-        i += 1u64
-        if m.role == "assistant" && m.tool_calls.is_some() {
-            while i < c.messages.len() && c.messages[i].role == "tool" {
-                let tm = truncate_tool_message_for_request(c.messages[i])
-                grp_tokens += estimate_message_tokens(tm)
-                grp.push(move tm)
-                i += 1u64
-            }
-        }
-        groups.push((start, grp, grp_tokens))
+    for i in next_floor..n {
+        out.push(truncate_tool_message_for_request(c.messages[i]))
     }
-
-    // Select groups from the end while fitting inside `token_budget`, always preserving at least `preserve_recent` tail groups.
-    let total_groups = groups.len()
-    let keep_from_group: u64 = total_groups
-    let tail_tokens: u32 = 0u32
-    let g_idx: u64 = total_groups
-    while g_idx > 0u64 {
-        g_idx -= 1u64
-        let (_, _, gtok) = groups[g_idx]
-        let kept_so_far = total_groups - g_idx
-        if kept_so_far <= preserve_recent || used_tokens + tail_tokens + gtok <= token_budget {
-            tail_tokens += gtok
-            keep_from_group = g_idx
-        } else {
-            break
-        }
-    }
-
-    let dropped_count: u64 = 0u64
-    for k in 0u64..keep_from_group {
-        let (_, grp, _) = groups[k]
-        dropped_count += grp.len()
-    }
-    let next_floor: u64 = if keep_from_group < total_groups {
-        let (start_idx, _, _) = groups[keep_from_group]
-        start_idx
-    } else {
-        c.messages.len()
-    }
-
-    for k in keep_from_group..total_groups {
-        let (_, grp, _) = groups[k]
-        for msg in grp {
-            out.push(msg.clone())
-        }
-    }
-
     RequestWindow {
         messages: out,
-        dropped_count,
+        dropped_count: next_floor - floor,
         next_floor,
-        estimated_tokens: used_tokens + tail_tokens,
+        estimated_tokens: used,
     }
 }

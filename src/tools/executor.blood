@@ -5,6 +5,8 @@ pub struct ToolExecutor {
     pub ctx: bloodbath.project.ProjectContext,
     pub cfg: bloodbath.Config,
     pub role: bloodbath.AgentRole,
+    priv schema_role: bloodbath.AgentRole,
+    priv schemas: Option<Vec<bloodbath.client.Tool>> = .None,
     pub cache: ReadFileCache,
     pub store: OutputStore,
     pub memory: Option<bloodbath.MemoryStore>,
@@ -21,10 +23,21 @@ pub fn ToolExecutor.new(
         ctx: ctx.clone(),
         cfg: cfg.clone(),
         role,
+        schema_role: role,
         cache: ReadFileCache.new(),
         store: OutputStore.new(ev),
         memory: memory.clone(),
     }
+}
+
+/// Build schemas on the first actual request and borrow them for subsequent turns.
+/// Authorization is always checked separately for each call in execute().
+pub fn ToolExecutor.advertised_tools(mut ex: ToolExecutor) -> view Option<Vec<bloodbath.client.Tool>> {
+    if ex.schemas.is_none() || ex.schema_role != ex.role {
+        ex.schemas = .Some(get_tools_for_role(ex.role))
+        ex.schema_role = ex.role
+    }
+    ex.schemas
 }
 
 /// Dispatch one tool call, enforcing `AgentRole.check_call` first.
@@ -83,9 +96,11 @@ pub fn ToolExecutor.execute(
         }
     }
     if name == "generate_project_index" {
-        let force = bloodbath.client.json_field_bool(args, "force") ?? false
-        let include = bloodbath.client.json_field_bool(args, "include_contents") ?? false
-        return try { bloodbath.project.generate_index(ex.ctx, force, include)? } catch {
+        let options = bloodbath.project.IndexOptions {
+            force: bloodbath.client.json_field_bool(args, "force") ?? false,
+            include_contents: bloodbath.client.json_field_bool(args, "include_contents") ?? false,
+        }
+        return try { bloodbath.project.generate_index(ex.ctx, options)? } catch {
             std.sys.IoError { .. } => "Error writing project index.",
             std.Malformed { .. } => "Error reading existing index.",
             bloodbath.client.AppError { msg } => msg,

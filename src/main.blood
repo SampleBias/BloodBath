@@ -1,4 +1,4 @@
-/// Blood Bath entry point: CLI dispatch and full interactive all-red Blood coding harness REPL.
+/// Blood Bath entry point: CLI dispatch and interactive Blood coding harness REPL.
 namespace bloodbath
 
 priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
@@ -16,6 +16,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         std.sys.FsSys,
+        std.os.ExitCleanup,
         std.tasks.PoolTasks,
         http.DnsLookup,
         tls.Unaudited,
@@ -32,11 +33,11 @@ pub fn main() -> u8 {
         let .Some(cmd) = cmd_opt else { return EXIT_USAGE_OR_CONFIG }
         match cmd {
             .Version => {
-                bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson_bold("bloodbath ${bloodbath.ui.VERSION}")}\n")
+                bloodbath.ui.write_out_quiet("${bloodbath.ui.accent("bloodbath ${bloodbath.ui.VERSION}")}\n")
                 EXIT_OK
             }
             .Help => {
-                bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson(CLI_USAGE)}\n")
+                bloodbath.ui.write_out_quiet("${bloodbath.ui.primary(CLI_USAGE)}\n")
                 EXIT_OK
             }
             .Run { args: run_args } => execute_headless_run(run_args),
@@ -45,18 +46,15 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn print_repl_help() needs { std.sys.Env, std.sys.Stdio } {
-    let help = "\nBlood Bath Commands:\n  /menu                     Open interactive settings menu (providers, Jev, LSP, keys, memory)\n  /model <id>               Switch active model for the current provider\n  /provider <name>          Switch provider (groq | openrouter | lmstudio)\n  /think <level>            Set thinking effort (default | low | medium | high)\n  /jev <on|off>             Toggle Jev 4-tier automatic routing\n  /ut <task>                Run task through Blood UT lifecycle (4 gates + independent Verifier)\n  /review [focus]           Run independent read-only Verifier on current working tree diff\n  /reasoning                Show full reasoning trace from the previous turn\n  /compact                  Compact conversation history and archive to JSONL\n  /clear                    Clear conversation history (keeps system prompt)\n  /status                   Show provider, model, token usage, context ring, and Blood LSP status\n  /index [refresh]          View or regenerate root `index.md`\n  /docs [add <t>|clear]     View, append to, or clear `.bloodbath/docs.md`\n  /memory [search|remember] List, search, or save facts to persistent project memory\n  /dream                    Run autoDream consolidation on recent transcripts now\n  /skills [name]            List discovered `SKILL.md` skills or inspect one by name\n  /lsp <on|off>             Toggle `blood lsp --stdio` integration\n  /version                  Print Blood Bath version\n  !                         Toggle persistent shell mode\n  !<command>                Run one shell command (supports `!cd <dir>`)\n  exit | quit               Exit Blood Bath\n"
-    bloodbath.ui.write_out_quiet(bloodbath.ui.red_crimson(help))
-}
-
-priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, http.Client } {
+priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, std.os.ExitCleanup, http.Client } {
     let cfg = try { Config.load()? } catch {
         std.sys.IoError { .. } => {
             bloodbath.ui.print_error("Failed to initialize ~/.bloodbath configuration directory.")
             return EXIT_USAGE_OR_CONFIG
         }
     }
+    let ui = bloodbath.ui.SessionUI { header: bloodbath.ui.LaunchHeader.start(cfg.pin_header) }
+    defer ui.header.finish()
     let cwd = std.sys.cwd() catch { std.sys.IoError { .. } => "." }
     let ctx = bloodbath.project.ProjectContext.discover(cwd)
     let session_id = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => "session" }
@@ -68,18 +66,16 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
 
     let skills = SkillCatalog.discover(ctx.root, cfg.data_dir)
     let sys_prompt = build_system_prompt(ctx, .Implementer, mem_opt, skills, true)
-    let conv = Conversation.new(sys_prompt)
+    let conv = Conversation.new(move sys_prompt)
     let executor = bloodbath.tools.ToolExecutor.new(ctx, cfg, .Implementer, mem_opt)
-    let archive = bloodbath.ui.ReasoningArchive.new()
     let metrics = MetricsRecorder.new(cfg.metrics_file, session_id)
     let reader = bloodbath.ui.StdinReader.new()
     let shell_mode: bool = false
 
-    bloodbath.ui.display_banner()
     bloodbath.ui.display_mode_header()
-    bloodbath.ui.display_cwd(ctx.cwd)
+    bloodbath.ui.display_cwd(bloodbath.project.format_path_for_display(ctx.cwd))
     if cfg.effective_chat_params().is_none() {
-        bloodbath.ui.print_warning("No API key configured for ${cfg.llm_provider.as_env_value()}. Type `/menu` to configure Groq, OpenRouter, or LM Studio.")
+        bloodbath.ui.print_warning("No credentials for ${cfg.llm_provider.as_env_value()}. Use /menu to set up a provider.")
     }
 
     loop {
@@ -90,6 +86,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
 
         let .Some(raw_input) = bloodbath.ui.read_chat_prompt(
             mut reader,
+            mut ui.header,
             cfg.llm_provider.as_env_value(),
             model_id,
             think_label,
@@ -98,6 +95,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             cwd_disp,
             shell_mode,
         ) else {
+            bloodbath.ui.write_out_quiet("\n")
             break
         }
 
@@ -106,30 +104,30 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             continue
         }
         if trimmed == "exit" || trimmed == "quit" || trimmed == "/exit" || trimmed == "/quit" {
-            bloodbath.ui.println_red("Exiting Blood Bath.")
+            bloodbath.ui.print_text("Exiting Blood Bath.")
             break
         }
         if trimmed == "!" {
             shell_mode = !shell_mode
+            if !shell_mode {
+                // Refresh once after a shell session, even if it ran many commands.
+                executor.ctx = ctx.clone()
+                conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
+            }
             bloodbath.ui.print_info(if shell_mode { "Entered shell mode (type `!` to return to agent mode)." } else { "Returned to Blood Bath agent mode." })
             continue
         }
-        if shell_mode {
-            let _ = run_shell_line(mut ctx, trimmed)
-            executor.ctx = ctx.clone()
-            conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
-            continue
-        }
-        if trimmed.starts_with("!") {
-            let sh_cmd = trimmed[1u64..trimmed.len()].trim()
-            let _ = run_shell_line(mut ctx, sh_cmd)
+        if shell_mode || trimmed.starts_with("!") {
+            let sh_cmd = if shell_mode { trimmed } else { trimmed[1u64..trimmed.len()].trim() }
+            let _ = run_shell_line(mut ctx, mut ui.header, sh_cmd)
+            if shell_mode { continue }
             executor.ctx = ctx.clone()
             conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
             continue
         }
 
         if trimmed == "/help" || trimmed == "/?" {
-            print_repl_help()
+            bloodbath.ui.display_help(ui.header.cols)
             continue
         }
         if trimmed == "/version" {
@@ -147,17 +145,17 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
         if trimmed == "/clear" {
             conv.clear_keeping_system()
             executor.cache.clear()
-            bloodbath.ui.clear_screen()
-            bloodbath.ui.display_banner()
+            ui.archive = bloodbath.ui.ReasoningArchive {}
+            ui.header.clear_work()
             bloodbath.ui.print_success("Conversation cleared.")
             continue
         }
         if trimmed == "/reasoning" || trimmed == "/o" {
-            archive.display_panel()
+            ui.archive.display_panel()
             continue
         }
         if trimmed == "/status" {
-            let ring = bloodbath.ui.red_dim(bloodbath.ui.format_context_ring(ctx_used.to_u64(), cfg.context_token_budget.to_u64()))
+            let ring = bloodbath.ui.muted(bloodbath.ui.format_context_ring(ctx_used.to_u64(), cfg.context_token_budget.to_u64()))
             let bill = bloodbath.ui.format_tokens_short(conv.total_billable_tokens)
             let cached = bloodbath.ui.format_tokens_short(conv.total_cached_tokens)
             let catalog_note: str = match bloodbath.client.find_model(bloodbath.client.default_groq_catalog(), model_id) {
@@ -165,7 +163,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
                 .None => "",
             }
             bloodbath.ui.print_info("Provider: ${cfg.llm_provider.as_env_value()} | Model: ${model_id}${catalog_note} | ${think_label} | Jev: ${if cfg.jev_enabled() { "on" } else { "off" }} | LSP: ${if cfg.blood_lsp_enabled { "on" } else { "off" }}")
-            bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("Context: ")}${ring} ${bloodbath.ui.red_dim("| Session tokens: ${bill} billable, ${cached} cached | Root: ${ctx.root}")}\n")
+            bloodbath.ui.write_out_quiet("${bloodbath.ui.muted("Context: ")}${ring} ${bloodbath.ui.muted("| Session tokens: ${bill} billable, ${cached} cached | Root: ${ctx.root}")}\n")
             continue
         }
         if trimmed == "/compact" {
@@ -256,14 +254,14 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
         }
         if trimmed == "/index" || trimmed == "/index refresh" {
             let res = if trimmed == "/index refresh" {
-                try { bloodbath.project.generate_index(ctx, false, false)? } catch {
+                try { bloodbath.project.generate_index(ctx)? } catch {
                     bloodbath.client.AppError { msg } => msg,
                     std.sys.IoError { .. } | std.Malformed { .. } => "Failed to refresh index.md.",
                 }
             } else {
                 try { bloodbath.project.read_index(ctx, true)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "Failed to read index.md." }
             }
-            bloodbath.ui.println_red(res)
+            bloodbath.ui.print_text(res)
             continue
         }
         if trimmed == "/docs" || trimmed.starts_with("/docs ") {
@@ -278,7 +276,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             } else {
                 let docs = try { bloodbath.project.read_docs(ctx.root)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
                 match docs {
-                    .Some(d) => bloodbath.ui.println_red(d),
+                    .Some(d) => bloodbath.ui.print_text(d),
                     .None => bloodbath.ui.print_info("No `.bloodbath/docs.md` found. Use `/docs add <text>`."),
                 }
             }
@@ -293,14 +291,14 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
                         let q = rest[7u64..rest.len()].trim()
                         let o = std.json.object()
                         o.push("pattern", bloodbath.client.json_str_val(q))
-                        bloodbath.ui.println_red(bloodbath.tools.exec_search_memory(m, o.finish()))
+                        bloodbath.ui.print_text(bloodbath.tools.exec_search_memory(m, o.finish()))
                     } else if rest.starts_with("remember ") {
                         let fact = rest[9u64..rest.len()].trim()
                         let ok: bool = try { m.remember_fact("notes", fact)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
                         if ok { bloodbath.ui.print_success("Saved fact to project memory.") }
                         else { bloodbath.ui.print_error("Failed to save memory fact.") }
                     } else {
-                        bloodbath.ui.println_red(bloodbath.tools.exec_list_memory(m))
+                        bloodbath.ui.print_text(bloodbath.tools.exec_list_memory(m))
                     }
                 }
                 .None => bloodbath.ui.print_warning("Project memory is unavailable."),
@@ -330,7 +328,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             } else if skills.is_empty() {
                 bloodbath.ui.print_info("No skills found in `.bloodbath/skills`, `skills/`, or `~/.bloodbath/skills`.")
             } else if skills.build_index_prompt() is .Some(s) {
-                bloodbath.ui.println_red(s)
+                bloodbath.ui.print_text(s)
             }
             continue
         }
@@ -340,7 +338,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             let gates = run_blood_gates(ctx)
             let diff = diff_since_snapshot(ctx, .None)
             let qc = run_verifier_subprocess(ctx, .Some(cfg.active_model_id()), "Review working tree changes", diff, gates, focus)
-            bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_bright(format_assessment(qc))}\n\n")
+            bloodbath.ui.write_out_quiet("\n${bloodbath.ui.primary(format_assessment(qc))}\n\n")
             continue
         }
         if trimmed.starts_with("/ut ") {
@@ -352,7 +350,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             if mem_opt is .Some(m) {
                 let _t: bool = try { m.append_transcript(session_id, "user", task_text)?; true } catch { std.sys.IoError { .. } => false }
             }
-            let (out, _, _) = run_ut_lifecycle(mut cfg, mut conv, mut executor, mut archive, metrics, task_text, false)
+            let (out, _, _) = run_ut_lifecycle(mut cfg, mut conv, mut executor, mut ui, metrics, task_text)
             if out.error is .Some(e) {
                 bloodbath.ui.print_error(e)
             }
@@ -363,7 +361,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
         if mem_opt is .Some(m) {
             let _tu: bool = try { m.append_transcript(session_id, "user", trimmed)?; true } catch { std.sys.IoError { .. } => false }
         }
-        let outcome = run_turn(mut cfg, mut conv, mut executor, mut archive, metrics, trimmed, false, false)
+        let outcome = run_turn(mut cfg, mut conv, mut executor, mut ui, metrics, trimmed, false)
         if outcome.error is .Some(e) {
             bloodbath.ui.print_error(e)
         } else if mem_opt is .Some(m) && !outcome.response.is_empty() {

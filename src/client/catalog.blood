@@ -47,14 +47,12 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
     let .Some(root) = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None } else {
         return models
     }
-    let .Some(dv) = root.get_view("data") else { return models }
-    let arr = dv.to_owned()
+    let .Some(arr) = root.get_view("data") else { return models }
     if !arr.is_array() {
         return models
     }
     for i in 0u64..arr.len() {
-        let .Some(iv) = arr.at_view(i) else { continue }
-        let item = iv.to_owned()
+        let .Some(item) = arr.at_view(i) else { continue }
         let .Some(id) = json_field_str(item, "id") else { continue }
         if id.trim().is_empty() { continue }
         let ctx = (json_field_u64(item, "context_length")
@@ -63,7 +61,7 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
         let max_out: Option<u32> = match json_field_u64(item, "max_completion_tokens") {
             .Some(n) => .Some(n.to_u32()),
             .None => match item.get_view("top_provider") {
-                .Some(tp) => match json_field_u64(tp.to_owned(), "max_completion_tokens") {
+                .Some(tp) => match json_field_u64(tp, "max_completion_tokens") {
                     .Some(n) => .Some(n.to_u32()),
                     .None => .None,
                 }
@@ -74,8 +72,7 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
         let prompt_m: Option<f64> = .None
         let comp_m: Option<f64> = .None
         if is_openrouter {
-            if item.get_view("pricing") is .Some(pv) {
-                let p = pv.to_owned()
+            if item.get_view("pricing") is .Some(p) {
                 if json_field_f64(p, "prompt") is .Some(pp) && pp >= 0.0 {
                     prompt_m = .Some(pp * 1_000_000.0)
                 }
@@ -98,10 +95,6 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
 }
 
 priv fn read_fresh_cache(cache_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let exists = std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return .None
-    }
     let st = std.sys.Fs.stat(cache_path) catch { std.sys.IoError { .. } => return .None }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let mod_s = st.modified.ns / 1_000_000_000i64
@@ -115,18 +108,22 @@ priv fn read_fresh_cache(cache_path: str) -> Option<str> needs { std.sys.Fs, std
     .Some(text)
 }
 
+pub struct CatalogOptions {
+    pub cache_name: str,
+    pub is_openrouter: bool = false,
+    pub force_refresh: bool = false,
+}
+
 pub fn fetch_provider_catalog(
     base_url: str,
     api_key: str,
     cache_dir: str,
-    cache_name: str,
-    is_openrouter: bool,
-    force_refresh: bool,
+    options: CatalogOptions,
 ) -> Vec<ModelInfo> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let cache_path = std.path.join_in(std.path.host_flavor(), cache_dir, cache_name)
-    if !force_refresh {
+    let cache_path = std.path.join_in(std.path.host_flavor(), cache_dir, options.cache_name)
+    if !options.force_refresh {
         if read_fresh_cache(cache_path) is .Some(cached) {
-            let parsed = parse_models_json(cached, is_openrouter)
+            let parsed = parse_models_json(cached, options.is_openrouter)
             if !parsed.is_empty() {
                 return parsed
             }
@@ -143,7 +140,7 @@ pub fn fetch_provider_catalog(
     let resp = try { http.Client.execute(req)? } catch {
         e => fail LlmError.Transport { msg: "Catalog fetch failed: ${e}" }
     }
-    let tb = std.bytes.Bytes.from_vec(resp.body.clone())
+    let tb = std.bytes.Bytes.from_vec(move resp.body)
     let body = tb.to_str() ?? ""
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail classify_http_error(resp.status, body, extract_rate_limits(resp.headers))
@@ -155,7 +152,7 @@ pub fn fetch_provider_catalog(
     } catch {
         std.sys.IoError { .. } => false
     }
-    parse_models_json(body, is_openrouter)
+    parse_models_json(body, options.is_openrouter)
 }
 
 pub fn find_model(catalog: Vec<ModelInfo>, id: str) -> Option<ModelInfo> {

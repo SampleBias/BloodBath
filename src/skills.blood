@@ -70,10 +70,7 @@ pub fn SkillCatalog.discover(project_root: str, global_data_dir: str) -> SkillCa
 }
 
 pub fn parse_skill_frontmatter(content: str, fallback_name: str) -> (str, str) {
-    let lines: Vec<str> = []
-    for line in content.lines() {
-        lines.push(line.clone())
-    }
+    let lines = content.lines_views()
     let name = fallback_name.clone()
     let description = "Workflow skill"
     if lines.len() >= 3u64 && lines[0u64].trim() == "---" {

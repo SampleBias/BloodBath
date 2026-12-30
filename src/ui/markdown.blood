@@ -1,142 +1,189 @@
-/// Streaming all-red Markdown terminal renderer for Blood Bath assistant replies.
+/// Streaming Markdown for assistant replies. Buffer only incomplete spans and line-oriented markup.
 namespace bloodbath.ui
+
+priv const CODE_END: str = "└────────────────────────────────────────────"
 
 pub struct MarkdownStream {
     pub pending_line: str = "",
     pub in_code_fence: bool = false,
-    pub code_lang: str = "",
+    pub colored: bool = false,
+    priv sent_prefix: bool = false,
+    priv waiting_for: str = "",
 }
 
-pub fn MarkdownStream.new() -> MarkdownStream {
-    MarkdownStream {}
+pub fn MarkdownStream.new() -> MarkdownStream needs { std.sys.Env, std.sys.Stdio } {
+    MarkdownStream { colored: color_enabled() }
 }
 
 pub fn MarkdownStream.push_chunk(mut ms: MarkdownStream, chunk: str) needs { std.sys.Env, std.sys.Stdio } {
-    for i in 0u64..chunk.len() {
-        let b = chunk.byte(i)
-        if b == '\n' {
-            let line = ms.pending_line.clone()
-            ms.pending_line = ""
-            let rendered = ms.render_line(line)
-            write_out_quiet("${rendered}\n")
-        } else if b != '\r' {
-            ms.pending_line.push(chunk[i..(i + 1u64)])
+    let out: str = ""
+    let start = 0u64
+    let bytes: [u8] = chunk
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' || bytes[i] == '\r' {
+            ms.pending_line.push(chunk[start..i])
+            if bytes[i] == '\n' {
+                ms.end_line(mut out)
+            }
+            start = i + 1u64
         }
     }
+    // Slice only at ASCII separators, never through a multi-byte UTF-8 character.
+    if start < chunk.len() {
+        let tail = chunk[start..chunk.len()]
+        if ms.pending_line.is_empty() && ms.can_stream(tail) {
+            if ms.in_code_fence && !ms.sent_prefix {
+                out.push(border("│ "))
+            }
+            append_styled(mut out, ESC_TEXT, tail, ms.colored)
+            ms.sent_prefix = true
+        } else {
+            ms.pending_line.push(tail)
+            // A long open span can receive thousands of ordinary text deltas.
+            // Only look for its closing marker when a delta could contain it.
+            if ms.waiting_for.is_empty() || tail.contains(ms.waiting_for) {
+                ms.flush_ready(mut out)
+            }
+        }
+    }
+    if !out.is_empty() {
+        write_out_quiet(out)
+    }
+}
+
+priv fn MarkdownStream.can_stream(ms: MarkdownStream, text: str) -> bool {
+    if !ms.sent_prefix {
+        let b = text.byte(0u64)
+        if b == ' ' || b == '\t' || b == '`' || b == '#' || b == '>' || b == '-' {
+            return false
+        }
+    }
+    ms.in_code_fence || (!text.contains("`") && !text.contains("*"))
+}
+
+/// Keep headings, quotes, language labels and possible horizontal rules
+/// together. Normal paragraphs, list items and indented code stream as they arrive.
+priv fn MarkdownStream.flush_ready(mut ms: MarkdownStream, mut out: str) {
+    if !ms.sent_prefix {
+        let head = ms.pending_line.trim_start_view()
+        if head.is_empty() || head.starts_with("```") || "```".starts_with(head) { return }
+        if ms.in_code_fence {
+            append_styled(mut out, ESC_BORDER, "│ ", ms.colored)
+        } else if head.starts_with("#") || head.starts_with(">")
+            || "---".starts_with(head.trim_end_view()) || "***".starts_with(head.trim_end_view()) {
+            return
+        }
+    }
+    let used = if ms.in_code_fence {
+        append_styled(mut out, ESC_TEXT, ms.pending_line, ms.colored)
+        ms.pending_line.len()
+    } else {
+        append_inline(mut out, ms.pending_line, ms.colored, false)
+    }
+    if used > 0u64 {
+        ms.sent_prefix = true
+        ms.pending_line = ms.pending_line[used..ms.pending_line.len()].clone()
+    }
+    ms.waiting_for = if ms.pending_line.starts_with("`") { "`" }
+        else if ms.pending_line.starts_with("**") { "*" }
+        else { "" }
+}
+
+priv fn MarkdownStream.end_line(mut ms: MarkdownStream, mut out: str) needs { std.sys.Env, std.sys.Stdio } {
+    let line = std.mem.take(mut ms.pending_line)
+    if !ms.sent_prefix {
+        out.push(ms.render_line(line))
+    } else if !line.is_empty() {
+        out.push(if ms.in_code_fence { primary(line) } else { render_inline_markdown(line, ms.colored) })
+    }
+    ms.sent_prefix = false
+    ms.waiting_for = ""
+    out.push("\n")
 }
 
 pub fn MarkdownStream.finish(mut ms: MarkdownStream) needs { std.sys.Env, std.sys.Stdio } {
-    if !ms.pending_line.is_empty() {
-        let line = ms.pending_line.clone()
-        ms.pending_line = ""
-        let rendered = ms.render_line(line)
-        write_out_quiet("${rendered}\n")
+    let out: str = ""
+    if ms.sent_prefix || !ms.pending_line.is_empty() {
+        ms.end_line(mut out)
     }
     if ms.in_code_fence {
         ms.in_code_fence = false
-        write_out_quiet("${red_deep("└────────────────────────────────────────────")}\n")
+        out.push("${border(CODE_END)}\n")
+    }
+    if !out.is_empty() {
+        write_out_quiet(out)
     }
 }
 
-/// Render a single Markdown line exclusively in Blood Bath's all-red palette.
-pub fn MarkdownStream.render_line(mut ms: MarkdownStream, line: str) -> str needs { std.sys.Env } {
-    let trimmed = line.trim()
+pub fn MarkdownStream.render_line(mut ms: MarkdownStream, line: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let trimmed = line.trim_view()
     if trimmed.starts_with("```") {
-        if !ms.in_code_fence {
-            ms.in_code_fence = true
-            ms.code_lang = trimmed[3u64..trimmed.len()].trim()
-            let label = if ms.code_lang.is_empty() { "code" } else { ms.code_lang.clone() }
-            return red_deep("┌─ ${label} ────────────────────────────────────")
-        } else {
-            ms.in_code_fence = false
-            ms.code_lang = ""
-            return red_deep("└────────────────────────────────────────────")
-        }
+        ms.in_code_fence = !ms.in_code_fence
+        if !ms.in_code_fence { return border(CODE_END) }
+        let lang = trimmed[3u64..trimmed.len()].trim()
+        let label = if lang.is_empty() { "code" } else { lang }
+        return "${border("┌─ ")}${accent(label)}${border(" ────────────────────────────────────")}"
     }
     if ms.in_code_fence {
-        return "${red_deep("│ " )}${red_blood(line)}"
+        return "${border("│ ")}${primary(line)}"
     }
     if trimmed.starts_with("### ") {
-        return red_crimson_bold(trimmed[4u64..trimmed.len()].clone())
+        return strong(trimmed[4u64..trimmed.len()].clone())
     }
     if trimmed.starts_with("## ") {
-        return red_bright(trimmed[3u64..trimmed.len()].clone())
+        return accent(trimmed[3u64..trimmed.len()].clone())
     }
     if trimmed.starts_with("# ") {
-        return red_bright("▌ ${trimmed[2u64..trimmed.len()]}")
+        return "${accent("▌ ")}${strong(trimmed[2u64..trimmed.len()].clone())}"
     }
     if trimmed.starts_with("> ") {
-        return "${red_deep("┃ ")}${red_dim(trimmed[2u64..trimmed.len()].clone())}"
+        return "${border("┃ ")}${muted(trimmed[2u64..trimmed.len()].clone())}"
     }
     if trimmed == "---" || trimmed == "***" {
-        return red_deep("─────────────────────────────────────────────────────────────────────────")
+        return border("─────────────────────────────────────────────────────────────────")
     }
-    render_inline_markdown(line)
+    render_inline_markdown(line, ms.colored)
 }
 
-pub fn render_inline_markdown(line: str) -> str needs { std.sys.Env } {
-    if !color_enabled() {
-        return line.clone()
-    }
-    let out: str = ""
-    let i: u64 = 0u64
-    let plain: str = ""
-    while i < line.len() {
-        let b = line.byte(i)
-        if b == '`' {
-            let close = find_byte_from(line, '`', i + 1u64)
-            if close < line.len() {
-                if !plain.is_empty() {
-                    out.push(red_crimson(plain))
-                    plain = ""
-                }
-                let code = line[(i + 1u64)..close].clone()
-                out.push(red_warn(code))
-                i = close + 1u64
-                continue
-            }
-        }
-        if b == '*' && i + 1u64 < line.len() && line.byte(i + 1u64) == '*' {
-            let close = find_double_star(line, i + 2u64)
-            if close < line.len() {
-                if !plain.is_empty() {
-                    out.push(red_crimson(plain))
-                    plain = ""
-                }
-                let bold_text = line[(i + 2u64)..close].clone()
-                out.push(red_bright(bold_text))
-                i = close + 2u64
-                continue
-            }
-        }
-        let dec = std.text.decode_char(line, i)
-        plain.push(line[i..(i + dec.len)])
-        i += dec.len
-    }
-    if !plain.is_empty() {
-        out.push(red_crimson(plain))
-    }
+/// Emit whole spans between Markdown delimiters instead of copying one character at a time.
+priv fn render_inline_markdown(line: str, colored: bool) -> str {
+    if line.is_empty() { return "" }
+    let out = std.text.with_capacity(line.len() + ESC_TEXT.len() + ESC_RESET.len())
+    let _ = append_inline(mut out, line, colored, true)
     out
 }
 
-priv fn find_byte_from(s: str, target: u8, start: u64) -> u64 {
-    let i = start
-    while i < s.len() {
-        if s.byte(i) == target {
-            return i
-        }
-        i += 1u64
+/// Returns the byte offset of the first unmatched opening delimiter, or
+/// the end of the text. At EOL, unmatched punctuation is literal.
+priv fn append_inline(mut out: str, line: str, colored: bool, complete: bool) -> u64 {
+    if !colored || (!line.contains("`") && !line.contains("*")) {
+        append_styled(mut out, ESC_TEXT, line, colored)
+        return line.len()
     }
-    s.len()
-}
-
-priv fn find_double_star(s: str, start: u64) -> u64 {
-    let i = start
-    while i + 1u64 < s.len() {
-        if s.byte(i) == '*' && s.byte(i + 1u64) == '*' {
-            return i
+    let plain = 0u64
+    let i = 0u64
+    let bytes: [u8] = line
+    while i < bytes.len() {
+        if !complete && bytes[i] == '*' && i + 1u64 == bytes.len() { break }
+        let delim = if bytes[i] == '`' { "`" }
+            else if bytes[i] == '*' && i + 1u64 < bytes.len() && bytes[i + 1u64] == '*' { "**" }
+            else { i += 1u64; continue }
+        let start = i + delim.len()
+        let .Some(close) = line.find_sub_in(start, bytes.len(), delim) else {
+            if !complete { break }
+            i += 1u64
+            continue
         }
-        i += 1u64
+        if i > plain {
+            append_styled(mut out, ESC_TEXT, line[plain..i], true)
+        }
+        let code = if delim == "`" { ESC_CODE } else { ESC_STRONG }
+        append_styled(mut out, code, line[start..close], true)
+        i = close + delim.len()
+        plain = i
     }
-    s.len()
+    if plain < i {
+        append_styled(mut out, ESC_TEXT, line[plain..i], true)
+    }
+    i
 }

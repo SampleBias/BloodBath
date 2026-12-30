@@ -58,12 +58,12 @@ pub fn archive_messages_jsonl(
     std.sys.Fs.make_dir_all(messages_dir)?
     let ts_ns = std.sys.Clock.wall().ns
     let path = std.path.join_in(std.path.host_flavor(), messages_dir, "compact_${session_id}_${ts_ns}.jsonl")
-    let out: str = ""
+    let out = std.json.Writer.new()
     for m in messages {
-        out.push(bloodbath.client.message_to_json(m).encode())
-        out.push("\n")
+        bloodbath.client.write_message(mut out, m)
+        out.newline()
     }
-    std.sys.write_text(path, out)?
+    std.sys.write_text(path, out.finish())?
     path
 }
 
@@ -75,36 +75,30 @@ pub fn apply_compaction_summary(
     if conv.messages.is_empty() {
         return
     }
-    let sys = conv.messages[0u64].clone()
-    let pinned: Vec<bloodbath.client.Message> = []
-    for idx in conv.pinned_indices {
-        if idx > 0u64 && idx < conv.messages.len() {
-            pinned.push(conv.messages[idx].clone())
-        }
-    }
     let total = conv.messages.len()
-    let tail_start: u64 = if total > 1u64 + preserve_recent { total - preserve_recent } else { 1u64 }
+    let tail_start: u64 = if total - 1u64 > preserve_recent { total - preserve_recent } else { 1u64 }
     while tail_start < total && conv.messages[tail_start].role == "tool" {
         tail_start += 1u64
     }
-    let tail: Vec<bloodbath.client.Message> = []
-    for i in tail_start..total {
-        tail.push(conv.messages[i].clone())
-    }
-    let rebuilt: Vec<bloodbath.client.Message> = [sys]
+    let rebuilt: Vec<bloodbath.client.Message> = [conv.messages[0u64].clone()]
     let new_pins: Vec<u64> = []
-    for p in pinned {
-        new_pins.push(rebuilt.len())
-        rebuilt.push(p.clone())
+    for idx in conv.pinned_indices {
+        if idx > 0u64 && idx < total {
+            new_pins.push(rebuilt.len())
+            rebuilt.push(conv.messages[idx].clone())
+        }
     }
     rebuilt.push(bloodbath.client.Message {
         role: "user",
         content: .Some("[CONVERSATION SUMMARY]\n${summary}"),
     })
-    for t in tail {
-        rebuilt.push(t.clone())
+    for i in tail_start..total {
+        if !conv.pinned_indices.contains(i) {
+            rebuilt.push(conv.messages[i].clone())
+        }
     }
     conv.messages = rebuilt
     conv.pinned_indices = new_pins
     conv.request_floor = 1u64
+    conv.last_prompt_tokens = .None
 }

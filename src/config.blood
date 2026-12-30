@@ -130,14 +130,12 @@ pub fn format_env_value(value: str) -> str {
     if value.is_empty() {
         return ""
     }
-    let needs_quote: bool = false
-    for i in 0u64..value.len() {
+    let needs_quote = for i in 0u64..value.len() {
         let b = value.byte(i)
         if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == '"' || b == '\'' {
-            needs_quote = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !needs_quote {
         return value.clone()
     }
@@ -234,6 +232,7 @@ pub struct Config {
     pub groq_tpm_limit: u32,
     pub max_tool_rounds: u32,
     pub preload_reads: bool,
+    pub pin_header: bool,
     pub metrics_file: Option<str>,
     pub env_overrides: Map<str, str>,
 }
@@ -243,13 +242,13 @@ priv fn lookup_env(
     project_env: Map<str, str>,
     global_env: Map<str, str>,
 ) -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var(key) is .Some(v) && !v.trim().is_empty() {
+    if std.sys.Env.var(key) is .Some(v) && !v.trim_view().is_empty() {
         return .Some(v)
     }
-    if project_env.get_view(key) is .Some(v) && !v.to_owned().trim().is_empty() {
+    if project_env.get_view(key) is .Some(v) && !v.trim_view().is_empty() {
         return .Some(v.to_owned())
     }
-    if global_env.get_view(key) is .Some(v) && !v.to_owned().trim().is_empty() {
+    if global_env.get_view(key) is .Some(v) && !v.trim_view().is_empty() {
         return .Some(v.to_owned())
     }
     .None
@@ -285,10 +284,6 @@ priv fn env_u32_or(
 }
 
 priv fn read_dotenv_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return Map.new()
-    }
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return Map.new(),
         std.Malformed { .. } => return Map.new(),
@@ -460,6 +455,7 @@ pub fn Config.load_in(
         groq_tpm_limit,
         max_tool_rounds,
         preload_reads,
+        pin_header: parse_bool_env(env_or("BLOODBATH_PIN_HEADER", "true", project_env, global_env)),
         metrics_file,
         env_overrides: Map.new(),
     }
@@ -762,7 +758,7 @@ pub fn format_thinking_indicator(model: str, configured: Option<str>) -> str {
         }
         .None => .None,
     }
-    match effective_reasoning_effort(model, cfg.clone()) {
+    match effective_reasoning_effort(model, cfg) {
         .Some(active) => "think ${active}",
         .None => match cfg {
             .Some(c) => "think ${c} (n/a)",

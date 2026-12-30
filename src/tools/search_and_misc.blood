@@ -18,7 +18,7 @@ pub fn exec_enhanced_grep(
     }
     let path_raw = bloodbath.client.json_field_str(args, "path") ?? "."
     let target = ctx.resolve_path(path_raw)
-    let include_ext = bloodbath.client.json_field_str(args, "include_ext")
+    let include_ext = std.text.ascii_lower_str((bloodbath.client.json_field_str(args, "include_ext") ?? "").trim())
     let case_insensitive = bloodbath.client.json_field_bool(args, "case_insensitive") ?? false
     let literal = bloodbath.client.json_field_bool(args, "literal") ?? false
     let ctx_lines_raw = bloodbath.client.json_field_u64(args, "context_lines") ?? 0u64
@@ -32,7 +32,6 @@ pub fn exec_enhanced_grep(
         let pat_eff = if case_insensitive { "(?i)${pattern}" } else { pattern.clone() }
         try { .Some(regex.Matcher.compile(pat_eff, regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
     }
-    let needle_low = std.text.ascii_lower_str(pattern)
 
     let files: Vec<str> = []
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target)?) } catch { std.sys.IoError { .. } => .None }
@@ -62,10 +61,7 @@ pub fn exec_enhanced_grep(
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
         }
-        let lines: Vec<str> = []
-        for l in text.lines() {
-            lines.push(l.clone())
-        }
+        let lines = text.lines_views()
         let rel = ctx.root_relative(file)
         for i in 0u64..lines.len() {
             if total_matches >= max_results {
@@ -75,7 +71,9 @@ pub fn exec_enhanced_grep(
             let matched: bool = match matcher_opt {
                 .Some(re) => regex.is_match(re, line),
                 .None => if case_insensitive {
-                    std.text.ascii_lower_str(line).contains(needle_low)
+                    try { let _ = std.text.find_fold_from(line, pattern, 0u64)?; true } catch {
+                        std.NotFound { .. } => false
+                    }
                 } else {
                     line.contains(pattern)
                 }
@@ -105,7 +103,7 @@ pub fn exec_enhanced_grep(
     store.bound_output("grep", "${header}${std.text.join(results, "\n")}")
 }
 
-priv fn collect_grep_files(dir: str, include_ext: Option<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn collect_grep_files(dir: str, include_ext: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if out.len() >= MAX_GREP_FILES {
         return
     }
@@ -123,13 +121,12 @@ priv fn collect_grep_files(dir: str, include_ext: Option<str>, mut out: Vec<str>
         match child.kind {
             .Dir => collect_grep_files(full, include_ext, mut out)?,
             .File => {
-                if include_ext is .Some(want) && !want.trim().is_empty() {
-                    let want_low = std.text.ascii_lower_str(want.trim())
+                if !include_ext.is_empty() {
                     let got = match std.path.extension_view_in(flavor, child.name) {
                         .Some(e) => std.text.ascii_lower_str(e.to_owned()),
                         .None => "",
                     }
-                    if got != want_low {
+                    if got != include_ext {
                         continue
                     }
                 }

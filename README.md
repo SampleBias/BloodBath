@@ -1,10 +1,10 @@
 # Blood Bath
 
-![Blood Bath](assets/bloodbath-launch.png)
+![Blood Bath's red block lettering, white tagline and grey session details](assets/bloodbath-launch.png)
 
-**A coding harness bathed in Blood.**
+**a coding harness bathed in Blood**
 
-Blood Bath is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) for building Blood projects. It is a Blood-native port of [Vybrid](https://github.com/SampleBias/vybrid) (without Mesh), rendered in an all-red terminal interface.
+Blood Bath is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) for building Blood projects. It is a Blood-native port of [Vybrid](https://github.com/SampleBias/vybrid) without Mesh.
 
 ## What It Does
 
@@ -45,6 +45,10 @@ bloodbath
 
 Type `/menu` on first launch to pick a provider and save your API key.
 
+The red logo stays at the top of supported interactive terminals while replies, commands and tools scroll below it. The full logo fits at 66 columns by 22 rows. Smaller windows use a compact title, and windows below 34 columns or 14 rows scroll normally. Resizing takes effect during streaming or at the next prompt.
+
+Some terminals only save lines to scrollback when the entire window scrolls. Set `BLOODBATH_PIN_HEADER=false` in your shell or either `.env` file to use normal scrollback. `NO_COLOR=1`, `TERM=dumb` and redirected output disable styling and pinning. The terminal controls the font.
+
 Run a single task headlessly:
 
 ```sh
@@ -79,7 +83,7 @@ Headless exit codes: `0` finished (or accepted under `--ut`), `1` error or rejec
 | `/dream` | Consolidate recent session transcripts into `MEMORY.md` |
 | `/skills [name]` | List or inspect `SKILL.md` skills |
 | `/lsp <on\|off>` | Toggle `blood lsp --stdio` |
-| `!` / `!<cmd>` | Enter shell mode or run a single shell command (supports `!cd`) |
+| `!` / `!<cmd>` | Enter shell mode or run a command with live output. Use `!cd` to change directories |
 | `exit` | Quit Blood Bath |
 
 ## Configuration
@@ -87,6 +91,10 @@ Headless exit codes: `0` finished (or accepted under `--ut`), `1` error or rejec
 Copy `.env.example` to `~/.bloodbath/.env` for global defaults, or `<project>/.env` for project-specific settings.
 
 Precedence: **shell environment > project `.env` > `~/.bloodbath/.env`**.
+
+## Local benchmarks
+
+Run `BLOOD_JOBS=2 blood bench --samples 11` to measure conversation selection, chat request encoding, stream decoding and numbered file ranges. The fixtures run offline. The times exclude provider and network latency.
 
 ## License
 

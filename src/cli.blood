@@ -72,7 +72,7 @@ priv fn parse_run(args: Vec<str>) -> CliCommand fails { CliError } {
     while i < args.len() {
         let arg = args[i]
         if positional_only {
-            set_task(mut run, arg.clone())?
+            set_task(mut run, arg)?
             i += 1u64
             continue
         }
@@ -111,7 +111,7 @@ priv fn parse_run(args: Vec<str>) -> CliCommand fails { CliError } {
         } else if arg.starts_with("-") {
             fail CliError { msg: "unknown option `${arg}`" }
         } else {
-            set_task(mut run, arg.clone())?
+            set_task(mut run, arg)?
         }
         i += 1u64
     }

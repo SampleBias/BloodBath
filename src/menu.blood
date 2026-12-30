@@ -1,4 +1,4 @@
-/// Full all-red interactive `/menu` configuration interface (Groq, OpenRouter, LM Studio, Jev, Blood LSP, SerpAPI, Docs, Memory).
+/// Interactive `/menu` configuration interface (Groq, OpenRouter, LM Studio, Jev, Blood LSP, SerpAPI, Docs, Memory).
 namespace bloodbath
 
 pub fn run_settings_menu(
@@ -15,18 +15,24 @@ pub fn run_settings_menu(
         let think_str = format_thinking_indicator(model, cfg.reasoning_effort)
         let serp_str = if cfg.serpapi_key.is_some() { "configured" } else { "not set" }
 
-        bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_bright("═══ Blood Bath Settings Menu ═══")}\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("Active: ${prov} | ${model} | ${think_str} | Jev: ${jev_str}")}\n\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1.")} Switch LLM provider (groq / openrouter / lmstudio)\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  2.")} Configure Groq (API key, model, Jev tiers, Compound)\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  3.")} Configure OpenRouter (API key, model, Jev tiers)\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  4.")} Configure LM Studio (base URL, API key, model)\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  5.")} Thinking / reasoning effort (${think_str})\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  6.")} Blood LSP settings (${lsp_str})\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  7.")} SerpAPI web search key (${serp_str})\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  8.")} Project docs, memory & index (.bloodbath/docs.md, MEMORY.md, index.md)\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  9.")} Test active provider connection\n")
-        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("  0.")} Back to chat\n\n")
+        let options = [
+            "Switch provider",
+            "Groq settings",
+            "OpenRouter settings",
+            "LM Studio settings",
+            "Thinking effort (${think_str})",
+            "Blood LSP (${lsp_str})",
+            "SerpAPI key (${serp_str})",
+            "Docs, memory and index",
+            "Test provider connection",
+            "Back to chat",
+        ]
+        let menu = "\n${bloodbath.ui.accent("Settings")}   ${bloodbath.ui.strong(prov)}   ${bloodbath.ui.muted("${model}  ·  Jev ${jev_str}")}\n"
+        for i in 0u64..options.len() {
+            let key = (i + 1u64) % 10u64
+            menu.push("  ${bloodbath.ui.accent("${key}.")} ${bloodbath.ui.primary(options[i])}\n")
+        }
+        bloodbath.ui.write_out_quiet(menu)
 
         let .Some(choice_raw) = bloodbath.ui.prompt_line(mut reader, "Menu [0-9]>") else { break }
         let choice = choice_raw.trim()
@@ -57,7 +63,7 @@ pub fn run_settings_menu(
 }
 
 priv fn menu_switch_provider(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Groq\n  2. OpenRouter\n  3. LM Studio\n")}")
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.primary("  1. Groq\n  2. OpenRouter\n  3. LM Studio\n")}")
     let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Provider [1-3]>") else { return }
     let t = raw.trim()
     let prov_opt: Option<LlmProvider> = if t == "1" || t == "groq" {
@@ -82,8 +88,8 @@ priv fn menu_switch_provider(mut cfg: Config, mut reader: bloodbath.ui.StdinRead
 }
 
 priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson_bold("Groq Settings")} (model: ${cfg.groq_model}, Jev: ${if cfg.groq_jev_routing { "on" } else { "off" }})\n")
-    bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1. Set GROQ_API_KEY\n  2. Set Groq model (from catalog or custom)\n  3. Toggle Groq Jev routing\n  4. Set Groq Jev 4-tier models\n  0. Back\n")}")
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.accent("Groq Settings")} (model: ${cfg.groq_model}, Jev: ${if cfg.groq_jev_routing { "on" } else { "off" }})\n")
+    bloodbath.ui.write_out_quiet("${bloodbath.ui.primary("  1. Set GROQ_API_KEY\n  2. Set Groq model (from catalog or custom)\n  3. Toggle Groq Jev routing\n  4. Set Groq Jev 4-tier models\n  0. Back\n")}")
     let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Groq [0-4]>") else { return }
     let t = raw.trim()
     if t == "1" {
@@ -95,7 +101,7 @@ priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReade
     } else if t == "2" {
         let catalog = match cfg.groq_api_key {
             .Some(k) => try {
-                bloodbath.client.fetch_provider_catalog(GROQ_BASE_URL, k, cfg.cache_dir, "groq_models.json", false, false)?
+                bloodbath.client.fetch_provider_catalog(GROQ_BASE_URL, k, cfg.cache_dir, bloodbath.client.CatalogOptions { cache_name: "groq_models.json" })?
             } catch {
                 bloodbath.client.LlmError.RateLimited { .. }
                 | bloodbath.client.LlmError.ContextLengthExceeded { .. }
@@ -109,7 +115,7 @@ priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReade
         }
         let max_show = if catalog.len() > 12u64 { 12u64 } else { catalog.len() }
         for i in 0u64..max_show {
-            bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("  ${i + 1u64}. ${catalog[i].id} (ctx ${catalog[i].context_window})")}\n")
+            bloodbath.ui.write_out_quiet("${bloodbath.ui.muted("  ${i + 1u64}. ${catalog[i].id} (ctx ${catalog[i].context_window})")}\n")
         }
         if bloodbath.ui.prompt_line(mut reader, "Pick number or enter model ID:") is .Some(ans) {
             let chosen = resolve_catalog_pick(catalog, ans.trim())
@@ -142,8 +148,8 @@ priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReade
 }
 
 priv fn menu_configure_openrouter(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson_bold("OpenRouter Settings")} (model: ${cfg.openrouter_model}, Jev: ${if cfg.jev_routing { "on" } else { "off" }})\n")
-    bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1. Set OPENROUTER_API_KEY\n  2. Set OpenRouter model\n  3. Toggle OpenRouter Jev routing\n  4. Set OpenRouter Jev 4-tier models\n  0. Back\n")}")
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.accent("OpenRouter Settings")} (model: ${cfg.openrouter_model}, Jev: ${if cfg.jev_routing { "on" } else { "off" }})\n")
+    bloodbath.ui.write_out_quiet("${bloodbath.ui.primary("  1. Set OPENROUTER_API_KEY\n  2. Set OpenRouter model\n  3. Toggle OpenRouter Jev routing\n  4. Set OpenRouter Jev 4-tier models\n  0. Back\n")}")
     let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "OpenRouter [0-4]>") else { return }
     let t = raw.trim()
     if t == "1" {
@@ -216,7 +222,7 @@ priv fn menu_configure_thinking(mut cfg: Config, mut reader: bloodbath.ui.StdinR
 }
 
 priv fn menu_configure_lsp(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Toggle Blood LSP (currently ${if cfg.blood_lsp_enabled { "on" } else { "off" }})\n  2. Set LSP command (currently `${cfg.blood_lsp_command}`)\n  3. Set LSP root override\n  0. Back\n")}")
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.primary("  1. Toggle Blood LSP (currently ${if cfg.blood_lsp_enabled { "on" } else { "off" }})\n  2. Set LSP command (currently `${cfg.blood_lsp_command}`)\n  3. Set LSP root override\n  0. Back\n")}")
     let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "LSP [0-3]>") else { return }
     let t = raw.trim()
     if t == "1" {
@@ -251,11 +257,11 @@ priv fn menu_project_knowledge(
     mut mem: Option<MemoryStore>,
     mut reader: bloodbath.ui.StdinReader,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Refresh project index (index.md)\n  2. View project docs (.bloodbath/docs.md)\n  3. Add note to project docs\n  4. Clear project docs\n  5. Run autoDream memory consolidation now\n  6. Clear project memory\n  0. Back\n")}")
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.primary("  1. Refresh project index (index.md)\n  2. View project docs (.bloodbath/docs.md)\n  3. Add note to project docs\n  4. Clear project docs\n  5. Run autoDream memory consolidation now\n  6. Clear project memory\n  0. Back\n")}")
     let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Knowledge [0-6]>") else { return }
     let t = raw.trim()
     if t == "1" {
-        let msg = try { bloodbath.project.generate_index(ctx, false, false)? } catch {
+        let msg = try { bloodbath.project.generate_index(ctx)? } catch {
             bloodbath.client.AppError { msg } => msg,
             std.sys.IoError { .. } | std.Malformed { .. } => "Failed to generate index.md.",
         }
@@ -263,7 +269,7 @@ priv fn menu_project_knowledge(
     } else if t == "2" {
         let docs = try { bloodbath.project.read_docs(ctx.root)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
         match docs {
-            .Some(d) => bloodbath.ui.println_red(d),
+            .Some(d) => bloodbath.ui.print_text(d),
             .None => bloodbath.ui.print_info("No project docs found."),
         }
     } else if t == "3" {

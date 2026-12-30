@@ -49,6 +49,20 @@ test "config dual env persistence and project discovery work in MemFs" {
     }
 }
 
+test "pinning defaults on and respects shell, project and user settings in order" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.FsSys } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/repo")
+        std.sys.Fs.make_dir_all("/repo")?
+        assert Config.load_in("/data", true)?.pin_header
+        std.sys.write_text("/data/.env", "BLOODBATH_PIN_HEADER=false\n")?
+        assert !Config.load_in("/data", true)?.pin_header
+        std.sys.write_text("/repo/.env", "BLOODBATH_PIN_HEADER=on\n")?
+        assert Config.load_in("/data", true)?.pin_header
+        std.sys.Env.Test.set("BLOODBATH_PIN_HEADER", "0")
+        assert !Config.load_in("/data", true)?.pin_header
+    }
+}
+
 test "skills catalog discovers workspace SKILL.md frontmatter" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/repo/.bloodbath/skills/blood-fix")?
@@ -107,4 +121,63 @@ test "metrics recorder writes JSONL event lines" {
         assert content.contains("\"kind\":\"turn\"")
         assert content.contains("\"session_id\":\"sess-42\"")
     }
+}
+
+test "request windows keep pins immediately, budget them once and preserve complete tool groups" {
+    let conv = Conversation.new("sys")
+    conv.push_pinned_message(bloodbath.client.Message { role: "user", content: .Some("task") })
+    conv.push_message(bloodbath.client.Message { role: "assistant", content: .Some("old") })
+    conv.push_message(bloodbath.client.Message {
+        role: "assistant",
+        tool_calls: .Some([
+            bloodbath.client.ToolCall { id: "a", function: bloodbath.client.FunctionCall { name: "one", arguments: "{}" } },
+            bloodbath.client.ToolCall { id: "b", function: bloodbath.client.FunctionCall { name: "two", arguments: "{}" } },
+        ]),
+    })
+    conv.push_message(bloodbath.client.Message { role: "tool", tool_call_id: .Some("a"), content: .Some("A") })
+    conv.push_message(bloodbath.client.Message { role: "tool", tool_call_id: .Some("b"), content: .Some("B") })
+    let win = conv.build_request_messages(1u32, 1u64)
+    assert win.next_floor == 3u64 && win.dropped_count == 2u64
+    assert win.messages.len() == 5u64
+    assert win.messages[1u64].content == .Some("task")
+    assert win.messages[2u64].role == "assistant"
+    assert win.messages[3u64].tool_call_id == .Some("a")
+    assert win.messages[4u64].tool_call_id == .Some("b")
+    assert win.estimated_tokens == estimate_messages_tokens(win.messages)
+    let exact = conv.build_request_messages(win.estimated_tokens, 0u64)
+    assert exact.messages == win.messages
+    let smaller = conv.build_request_messages(win.estimated_tokens - 1u32, 0u64)
+    assert smaller.messages.len() == 2u64
+    assert smaller.messages[1u64].content == .Some("task")
+    conv.advance_request_floor(win.next_floor)
+    let again = conv.build_request_messages(100_000u32, 4u64)
+    assert again.messages == win.messages
+}
+
+test "recent pinned prompts appear only once after compaction and archives retain JSONL boundaries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let conv = Conversation.new("system")
+        conv.push_pinned_message(bloodbath.client.Message { role: "user", content: .Some("a\nb") })
+        conv.push_message(bloodbath.client.Message { role: "assistant", content: .Some("reply") })
+        conv.last_prompt_tokens = .Some(900u32)
+        let path = archive_messages_jsonl("/messages", "session", conv.messages)?
+        let data = std.sys.Fs.read_text(path)?
+        let lines = data.lines()
+        assert lines.len() == 3u64 && data.ends_with("\n")
+        let second = std.json.Value.parse(lines[1u64])?
+        assert bloodbath.client.json_field_str(second, "content") == .Some("a\nb")
+        apply_compaction_summary(mut conv, "short", 4u64)
+        assert conv.messages.len() == 4u64
+        assert conv.pinned_indices == [1u64]
+        assert conv.messages[1u64].content == .Some("a\nb")
+        assert conv.messages[3u64].content == .Some("reply")
+        assert conv.last_prompt_tokens.is_none()
+    }
+}
+
+test "server errors stop after retries and one fallback model" {
+    let tiers = bloodbath.client.TierModels { quick: "a", prep: "b", code: "c", code_hard: "d" }
+    let error = bloodbath.client.LlmError.ServerError { status: 503u16, msg: "unavailable" }
+    assert decide_recovery(error, 2u32, "b", "a", 500u32, .Some(tiers.clone())) is .SwitchModel { .. }
+    assert decide_recovery(error, 3u32, "d", "a", 500u32, .Some(tiers)) is .Abort { .. }
 }

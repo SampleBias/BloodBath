@@ -87,58 +87,37 @@ priv fn trim_trailing_slash(s: str) -> str {
 /// Parse duration headers such as `"1m30s"`, `"450ms"`, `"12.5s"`, or plain seconds `"6"`.
 pub fn parse_reset_duration_secs(raw: str) -> Option<u64> {
     let s = std.text.ascii_lower_str(raw.trim())
-    if s.is_empty() {
-        return .None
-    }
-    let plain_opt: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+    if s.is_empty() { return .None }
+    let plain: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
         std.Malformed { .. } | std.Overflow { .. } => .None,
     }
-    if plain_opt is .Some(plain) {
-        return .Some(plain)
-    }
-    let total_ms: u64 = 0u64
-    let cur_num: str = ""
-    let i: u64 = 0u64
-    let matched_any: bool = false
+    if plain.is_some() { return plain }
+
+    // An unrecognized Retry-After value (including an HTTP date) must not
+    // leave the parser spinning at the first punctuation or space.
+    let i = 0u64
+    let total_ms = 0.0
     while i < s.len() {
-        let b = s.byte(i)
-        if (b >= '0' && b <= '9') || b == '.' {
-            cur_num.push(s[i..(i + 1u64)])
+        let start = i
+        while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') {
             i += 1u64
-        } else {
-            let unit: str = ""
-            while i < s.len() && s.byte(i) >= 'a' && s.byte(i) <= 'z' {
-                unit.push(s[i..(i + 1u64)])
-                i += 1u64
-            }
-            if !cur_num.is_empty() {
-                let val = try { std.num.parse_f64(cur_num)? } catch { std.Malformed { .. } => 0.0 }
-                if unit == "h" {
-                    total_ms += (val * 3_600_000.0).to_u64()
-                    matched_any = true
-                } else if unit == "m" {
-                    total_ms += (val * 60_000.0).to_u64()
-                    matched_any = true
-                } else if unit == "ms" {
-                    total_ms += val.to_u64()
-                    matched_any = true
-                } else if unit == "s" || unit.is_empty() {
-                    total_ms += (val * 1_000.0).to_u64()
-                    matched_any = true
-                }
-                cur_num = ""
-            }
         }
+        if start == i { return .None }
+        let value = std.num.parse_f64(s[start..i]) catch { std.Malformed { .. } => return .None }
+        let unit_start = i
+        while i < s.len() && std.text.is_ascii_lower(s.byte(i)) { i += 1u64 }
+        let unit = s[unit_start..i]
+        let scale = if unit == "h" { 3_600_000.0 }
+            else if unit == "m" { 60_000.0 }
+            else if unit == "ms" { 1.0 }
+            else if unit == "s" || unit.is_empty() { 1_000.0 }
+            else { return .None }
+        total_ms += value * scale
+        while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1u64 }
     }
-    if !cur_num.is_empty() {
-        let val = try { std.num.parse_f64(cur_num)? } catch { std.Malformed { .. } => 0.0 }
-        total_ms += (val * 1_000.0).to_u64()
-        matched_any = true
-    }
-    if !matched_any {
-        return .None
-    }
-    .Some((total_ms + 999u64) / 1_000u64)
+    let seconds = (total_ms / 1_000.0).ceil()
+    if !seconds.is_finite() || seconds >= std.u64.MAX.to_f64() { return .None }
+    .Some(seconds.to_u64())
 }
 
 pub fn extract_rate_limits(headers: http.ClientHeaders) -> RateLimitInfo {
@@ -177,41 +156,55 @@ pub fn build_chat_request_body(
     tools: Option<Vec<Tool>>,
     stream: bool,
 ) -> str {
-    let o = std.json.object()
-    o.push("model", json_str_val(client.model))
-    let msg_vals: Vec<std.json.Value> = []
+    // One pass over lengths avoids repeated growth and copying of big requests.
+    // Allow a byte per estimated token for JSON escaping, plus the tool schemas.
+    let schema_bytes = if tools is .Some(items) { items.len() * 512u64 } else { 0u64 }
+    let capacity = 256u64 + bloodbath.estimate_messages_tokens(messages).to_u64() * 5u64 + schema_bytes
+    let w = std.json.Writer.with_capacity(capacity)
+    w.begin_object()
+    w.field_str("model", client.model)
+    w.key("messages")
+    w.begin_array()
     for m in messages {
-        msg_vals.push(message_to_json(m))
+        write_message(mut w, m)
     }
-    o.push("messages", json_list(msg_vals))
-    o.push("stream", json_bool_val(stream))
+    w.end_array()
+    w.field_bool("stream", stream)
     if stream {
-        let so = std.json.object()
-        so.push("include_usage", json_bool_val(true))
-        o.push("stream_options", so.finish())
+        w.key("stream_options")
+        w.begin_object()
+        w.field_bool("include_usage", true)
+        w.end_object()
     }
     if client.tuning.max_completion_tokens > 0u32 {
-        o.push("max_completion_tokens", std.json.Value.from_u64(client.tuning.max_completion_tokens.to_u64()))
+        w.field_u64("max_completion_tokens", client.tuning.max_completion_tokens.to_u64())
     }
-    o.push("temperature", std.json.Value.from_f64(client.tuning.temperature))
-
-    if bloodbath.effective_reasoning_effort(client.model, client.tuning.reasoning_effort.clone()) is .Some(effort) {
-        o.push("reasoning_effort", json_str_val(effort))
+    w.field_f64("temperature", client.tuning.temperature)
+    if bloodbath.effective_reasoning_effort(client.model, client.tuning.reasoning_effort) is .Some(effort) {
+        w.field_str("reasoning_effort", effort)
     }
-    if client.is_groq {
-        if client.tuning.service_tier is .Some(tier) && !tier.is_empty() && tier != "auto" {
-            o.push("service_tier", json_str_val(tier))
-        }
+    if client.is_groq && client.tuning.service_tier is .Some(tier) && !tier.is_empty() && tier != "auto" {
+        w.field_str("service_tier", tier)
     }
     if tools is .Some(tlist) && !tlist.is_empty() {
-        let tvals: Vec<std.json.Value> = []
+        w.key("tools")
+        w.begin_array()
         for t in tlist {
-            tvals.push(tool_to_json(t))
+            w.begin_object()
+            w.field_str("type", t.tool_type)
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.function.name)
+            w.field_str("description", t.function.description)
+            w.field("parameters", t.function.parameters)
+            w.end_object()
+            w.end_object()
         }
-        o.push("tools", json_list(tvals))
-        o.push("tool_choice", json_str_val("auto"))
+        w.end_array()
+        w.field_str("tool_choice", "auto")
     }
-    o.finish().encode()
+    w.end_object()
+    w.finish()
 }
 
 pub fn build_http_post(client: LlmClient, path_suffix: str, body: str, streaming: bool) -> http.ClientRequest fails { LlmError } {
@@ -274,7 +267,7 @@ priv fn extract_error_message(body: str) -> str {
     let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
     if val_opt is .Some(val) {
         if val.get_view("error") is .Some(ev) {
-            let e = ev.to_owned()
+            let e = ev
             if json_field_str(e, "message") is .Some(m) {
                 return m
             }
@@ -294,11 +287,22 @@ priv fn extract_error_message(body: str) -> str {
     }
 }
 
-priv struct ToolCallAcc {
-    id: str,
-    call_type: str,
-    name: str,
-    arguments: str,
+priv fn append_tool_delta(mut call: ToolCall, delta: ToolCallDelta) {
+    if delta.id is .Some(id) && !id.is_empty() { call.id = id.clone() }
+    if delta.call_type is .Some(ct) && !ct.is_empty() { call.call_type = ct.clone() }
+    if delta.function is .Some(fd) {
+        if fd.name is .Some(nm) { call.function.name.push(nm) }
+        if fd.arguments is .Some(args) { call.function.arguments.push(args) }
+    }
+}
+
+/// Allocate one entry per actual call, even for sparse or out-of-order indices.
+priv fn collect_tool_delta(mut calls: Map<u64, ToolCall>, delta: ToolCallDelta) {
+    if !calls.modify(delta.index, { mut call => append_tool_delta(mut call, delta) }) {
+        let call = ToolCall { id: "", function: FunctionCall { name: "", arguments: "" } }
+        append_tool_delta(mut call, delta)
+        calls.insert(delta.index, move call)
+    }
 }
 
 /// Stream a chat completion over SSE, invoking `on_chunk` as each chunk arrives and returning
@@ -321,19 +325,16 @@ pub fn LlmClient.send_chat_stream(
     client.last_rate_limits = rl
 
     if status < 200u16 || status >= 300u16 {
-        let err_vec: Vec<u8> = []
+        let err_bytes = std.bytes.Bytes.new()
         loop {
             let chunk = try { http.Client.read_body(mut handle, 16_384u64)? } catch {
                 http.ClientError.Request { .. } | http.ClientError.Response { .. } => break
             }
-            for b in chunk.data {
-                err_vec.push(b)
-            }
-            if chunk.done || err_vec.len() > 65_536u64 {
+            err_bytes.push_bytes(chunk.data.view_of())
+            if chunk.done || err_bytes.len() > 65_536u64 {
                 break
             }
         }
-        let err_bytes = std.bytes.Bytes.from_vec(move err_vec)
         let err_text = err_bytes.to_str() ?? "(non-utf8 error body)"
         fail classify_http_error(status, err_text, rl)
     }
@@ -342,7 +343,7 @@ pub fn LlmClient.send_chat_stream(
     let full_content: str = ""
     let full_reasoning: str = ""
     let summaries: Vec<str> = []
-    let accs: Vec<ToolCallAcc> = []
+    let calls: Map<u64, ToolCall> = Map.new()
     let finish_reason: Option<str> = .None
     let usage: Option<Usage> = .None
     let done_marker: bool = false
@@ -362,7 +363,7 @@ pub fn LlmClient.send_chat_stream(
                     _ => fail LlmError.MalformedStream { msg: "Malformed SSE stream" }
                 }
                 let .Some(ev) = ev_opt else { break }
-                let data = ev.data.trim()
+                let data = ev.data.trim_view()
                 if data.is_empty() {
                     continue
                 }
@@ -391,23 +392,7 @@ pub fn LlmClient.send_chat_stream(
                         summaries.push(s.clone())
                     }
                     for tcd in choice.delta.tool_calls {
-                        while accs.len() <= tcd.index {
-                            accs.push(ToolCallAcc { id: "", call_type: "function", name: "", arguments: "" })
-                        }
-                        if tcd.id is .Some(id) && !id.is_empty() {
-                            accs[tcd.index].id = id.clone()
-                        }
-                        if tcd.call_type is .Some(ct) && !ct.is_empty() {
-                            accs[tcd.index].call_type = ct.clone()
-                        }
-                        if tcd.function is .Some(fd) {
-                            if fd.name is .Some(nm) {
-                                accs[tcd.index].name.push(nm)
-                            }
-                            if fd.arguments is .Some(args) {
-                                accs[tcd.index].arguments.push(args)
-                            }
-                        }
+                        collect_tool_delta(mut calls, tcd)
                     }
                 }
                 on_chunk(sc)
@@ -418,21 +403,14 @@ pub fn LlmClient.send_chat_stream(
         }
     }
 
-    let final_tools: Vec<ToolCall> = []
-    let idx: u64 = 0u64
-    for a in accs {
-        if !a.name.trim().is_empty() {
-            let call_id = if a.id.is_empty() { "call_${idx}" } else { a.id.clone() }
-            final_tools.push(ToolCall {
-                id: call_id,
-                call_type: a.call_type.clone(),
-                function: FunctionCall {
-                    name: a.name.clone(),
-                    arguments: a.arguments.clone(),
-                },
-            })
-        }
-        idx += 1u64
+    let indices = calls.keys()
+    indices.sort_u64()
+    let final_tools: Vec<ToolCall> = Vec.with_capacity(indices.len())
+    for idx in indices {
+        let .Some(call) = calls.remove(idx) else { continue }
+        if call.function.name.trim_view().is_empty() { continue }
+        if call.id.is_empty() { call.id = "call_${idx}" }
+        final_tools.push(move call)
     }
 
     StreamTurnResult {
@@ -458,7 +436,7 @@ pub fn LlmClient.send_chat_completion(
     }
     let rl = extract_rate_limits(resp.headers)
     client.last_rate_limits = rl
-    let text_bytes = std.bytes.Bytes.from_vec(resp.body.clone())
+    let text_bytes = std.bytes.Bytes.from_vec(move resp.body)
     let resp_text = text_bytes.to_str() ?? ""
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail classify_http_error(resp.status, resp_text, rl)
@@ -467,16 +445,16 @@ pub fn LlmClient.send_chat_completion(
         e => fail LlmError.MalformedStream { msg: "Invalid completion JSON: ${e}" }
     }
     let usage: Option<Usage> = match root.get_view("usage") {
-        .Some(u) => parse_usage(u.to_owned()),
+        .Some(u) => parse_usage(u),
         .None => .None,
     }
     let content: str = ""
     if root.get_view("choices") is .Some(cv) {
-        let arr = cv.to_owned()
+        let arr = cv
         if arr.is_array() && arr.len() > 0u64 {
             if arr.at_view(0u64) is .Some(c0) {
-                if c0.to_owned().get_view("message") is .Some(mv) {
-                    content = json_field_str(mv.to_owned(), "content") ?? ""
+                if c0.get_view("message") is .Some(mv) {
+                    content = json_field_str(mv, "content") ?? ""
                 }
             }
         }
@@ -499,7 +477,7 @@ pub fn LlmClient.test_connection(client: LlmClient) -> bool needs { http.Client 
         true
     } else {
         let rl = extract_rate_limits(resp.headers)
-        let tb = std.bytes.Bytes.from_vec(resp.body.clone())
+        let tb = std.bytes.Bytes.from_vec(move resp.body)
         fail classify_http_error(resp.status, tb.to_str() ?? "", rl)
     }
 }
