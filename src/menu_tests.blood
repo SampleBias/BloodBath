@@ -1,0 +1,188 @@
+namespace bloodbath
+
+priv fn catalog_reply(target: str, data: str) -> http.StubRoute {
+    http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Target { target: target.clone() },
+        reply: .Ok { status: 200u16, body: std.bytes.of_str(data) },
+    }
+}
+
+priv fn openrouter_stub() -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [
+        catalog_reply("/api/v1/models?output_modalities=all", r#"{"data":[
+            {"id":"lab/general","name":"Compass","supported_parameters":["tools"]},
+            {"id":"lab/coder","supported_parameters":["tools"],"benchmarks":{"artificial_analysis":{"coding_agent_index":78}}},
+            {"id":"lab/fast:free","supported_parameters":["tools"]},
+            {"id":"lab/large","supported_parameters":["tools"]}
+        ]}"#),
+        catalog_reply("/api/v1/models?category=programming", r#"{"data":[{"id":"lab/large"},{"id":"lab/coder"}]}"#),
+        catalog_reply("/api/v1/models?category=technology", r#"{"data":[{"id":"lab/general"},{"id":"lab/large"}]}"#),
+    ] }
+}
+
+priv fn groq_stub() -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [
+        catalog_reply("/openai/v1/models", r#"{"data":[
+            {"id":"whisper-large-v3"},{"id":"lab/coder"},{"id":"chat-01"},{"id":"chat-02"},
+            {"id":"chat-03"},{"id":"chat-04"},{"id":"chat-05"},{"id":"chat-06"},
+            {"id":"chat-07"},{"id":"chat-08"},{"id":"chat-09"},{"id":"chat-10"},
+            {"id":"chat-11"},{"id":"chat-12"},{"id":"chat-13"},{"id":"chat-14"}
+        ]}"#),
+    ] }
+}
+
+priv fn enter_settings(mut cfg: Config, input: str) -> str needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Fs, std.sys.Tty, http.Client,
+} fails { std.Malformed } {
+    let ctx = bloodbath.project.ProjectContext.from_root("/work")
+    let mem: Option<MemoryStore> = .None
+    let reader = bloodbath.ui.StdinReader.new()
+    let header = bloodbath.ui.SessionUI {}.header
+    header.cols = 80u64
+    header.rows = 24u64
+    header.pinned_rows = 9u64
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text(input)
+    run_settings_menu(mut cfg, mut ctx, mut mem, mut reader, mut header)
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "OpenRouter settings browse Programming in provider order and select from another category" {
+    provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        let text = enter_settings(mut cfg, "3\n2\nc\n1\n1\n0\n")?
+        assert text.contains("Programming") && text.contains("Marketing/SEO")
+        assert cfg.openrouter_model == "lab/large"
+        assert cfg.llm_provider is .Groq && !cfg.jev_enabled()
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let filtered = enter_settings(mut cfg, "3\n2\nc technology\n/compASS\n1\n0\n")?
+        assert filtered.contains("Technology") && cfg.openrouter_model == "lab/general"
+        assert http.ClientStubCtrl.request_count() == 3u64
+        assert Config.load_in("/data", true)?.openrouter_model == "lab/general"
+        assert std.sys.Fs.read_text("/data/.env")? == std.sys.Fs.read_text("/work/.env")?
+    }
+}
+
+test "Groq settings page through all active models and confirm non-chat choices" {
+    provide { http.Client.Stub(groq_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        cfg.groq_api_key = .Some("test-only")
+        let text = enter_settings(mut cfg, "2\n2\nn\n99\n16\nn\n15\n0\n")?
+        assert text.contains("16 models") && text.contains("2/2") && text.contains("chat-14")
+        assert text.contains("Invalid model number") && text.contains("no chat endpoint")
+        assert cfg.groq_model == "chat-14"
+        assert cfg.openrouter_model == DEFAULT_OPENROUTER_MODEL
+        assert Config.load_in("/data", true)?.groq_model == "chat-14"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "OpenRouter Jev edits all four tiers from one catalog without changing the direct model" {
+    provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        cfg.openrouter_api_key = .Some("test-only")
+        let output = enter_settings(mut cfg, "3\n4\n/Compass\n1\nb\n1\nc programming\n1\nf\n1\n0\n")?
+        assert output.contains("Jev 1/4 · prep") && output.contains("Jev 2/4 · code")
+        assert output.contains("Jev 3/4 · code-hard") && output.contains("Jev 4/4 · quick")
+        assert !output.contains("test-only") && !output.contains("\x1b")
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let expected = bloodbath.client.TierModels {
+            prep: "lab/general", code: "lab/coder", code_hard: "lab/large", quick: "lab/fast:free",
+        }
+        assert cfg.jev_tier_models() == expected && !cfg.jev_routing && cfg.llm_provider is .Groq
+        assert cfg.openrouter_model == DEFAULT_OPENROUTER_MODEL
+        assert std.sys.Fs.read_text("/data/.env")? == std.sys.Fs.read_text("/work/.env")?
+        let loaded = Config.load_in("/data", true)?
+        loaded.llm_provider = .OpenRouter
+        loaded.jev_routing = true
+        assert loaded.active_jev_tiers() == .Some(expected)
+    }
+}
+
+test "Groq Jev can keep a tier, choose from a category or page, and use a manual model ID" {
+    provide { http.Client.Stub(groq_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        cfg.groq_api_key = .Some("test-only")
+        let initial = cfg.jev_tier_models()
+        let output = enter_settings(mut cfg, "2\n4\n\nc\nCoding\n1\ng 2\n14\nlab/new-model\n2\n3\n0\n")?
+        assert output.contains("Groq · local categories") && output.contains("Jev 4/4 · quick")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let loaded = Config.load_in("/data", true)?
+        assert loaded.jev_tier_models() == initial
+        assert loaded.active_jev_tiers() == .Some(bloodbath.client.TierModels {
+            prep: DEFAULT_GROQ_MODEL, code: "lab/coder", code_hard: "chat-13", quick: "lab/new-model",
+        })
+        assert loaded.groq_model == DEFAULT_GROQ_MODEL && !loaded.jev_routing
+    }
+}
+
+test "Jev cancel, EOF and keeping all tiers leave settings untouched" {
+    provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        let initial = cfg.jev_tier_models()
+        let cancelled = enter_settings(mut cfg, "3\n4\n1\n2\n3\nq\n0\n")?
+        assert cancelled.contains("No changes saved")
+        let _ = enter_settings(mut cfg, "3\n4\n\n\n\n\n0\n")?
+        let _ = enter_settings(mut cfg, "3\n4\n2\n")?
+        assert cfg.jev_tier_models() == initial
+        assert !std.sys.Fs.exists("/data/.env")? && !std.sys.Fs.exists("/work/.env")?
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "model picker refresh retains the current category and search, and rejects invalid numbers" {
+    provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        let text = enter_settings(mut cfg, "3\n2\nc 5\n/large\nr\n-1\n9999999999999999999999999\ni 1\n\n1\n0\n")?
+        assert text.contains("Technology /large") && text.contains("OpenRouter Programming #1")
+        assert std.text.count(text, "Invalid model number") == 2u64
+        assert cfg.openrouter_model == "lab/large"
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "cloud settings show the selected provider's current four Jev assignments" {
+    provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let cfg = Config.load_in("/data", false)?
+        cfg.jev_model_code = "lab/router-code"
+        cfg.groq_jev_models.code = "lab/groq-code"
+        let first = enter_settings(mut cfg, "3\n0\n0\n")?
+        let second = enter_settings(mut cfg, "2\n0\n0\n")?
+        assert first.contains("lab/router-code") && !first.contains("lab/groq-code")
+        assert second.contains("lab/groq-code") && !second.contains("lab/router-code")
+        assert first.contains("prep") && first.contains("code-hard") && first.contains("quick")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "unavailable categories leave the full OpenRouter catalog searchable" {
+    let stub = http.ClientStubConfig { routes: [
+        catalog_reply("/api/v1/models?output_modalities=all", r#"{"data":[
+            {"id":"lab/code-test","supported_parameters":["tools"]},
+            {"id":"lab/text","supported_parameters":[]}
+        ]}"#),
+    ] }
+    provide { http.Client.Stub(move stub), std.sys.MemFs(), std.sys.Clock.Test,
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        let cfg = Config.load_in("/data", false)?
+        let text = enter_settings(mut cfg, "3\n2\nc invalid\nc science\n/unknown\na\nt\n1\n0\n")?
+        assert text.contains("Programming unavailable") && text.contains("Unknown category")
+        assert text.contains("Category unavailable") && text.contains("No matches")
+        assert cfg.openrouter_model == "lab/code-test" && http.ClientStubCtrl.request_count() == 3u64
+    }
+}

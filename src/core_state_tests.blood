@@ -181,3 +181,31 @@ test "server errors stop after retries and one fallback model" {
     assert decide_recovery(error, 2u32, "b", "a", 500u32, .Some(tiers.clone())) is .SwitchModel { .. }
     assert decide_recovery(error, 3u32, "d", "a", 500u32, .Some(tiers)) is .Abort { .. }
 }
+
+test "Jev validates before saving and preserves both files and the other provider" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.FsSys } {
+        std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/home")?
+        let project = "# project\nexport BLOODBATH_JEV_MODEL_PREP=old\nBLOODBATH_GROQ_JEV_MODEL_CODE=keep-this\n"
+        let global = "# global\nGROQ_MODEL='original'\nBLOODBATH_JEV_MODEL_CODE=old-code\n"
+        std.sys.write_text("/work/.env", project)?
+        std.sys.write_text("/home/.env", global)?
+        let cfg = Config.load_in("/home", true)?
+        let old = cfg.jev_tier_models()
+        let tiers = bloodbath.client.TierModels { prep: "~prep", code: "lab/coder", code_hard: "lab/hard", quick: "bad id" }
+        let rejected = try { cfg.set_jev_models(tiers)?; false } catch { bloodbath.client.AppError { .. } => true, _ => ? }
+        assert rejected && cfg.jev_tier_models() == old && cfg.env_overrides.is_empty()
+        assert std.sys.Fs.read_text("/work/.env")? == project && std.sys.Fs.read_text("/home/.env")? == global
+        tiers.quick = "lab/fast:free"
+        cfg.set_jev_models(tiers)?
+        let saved = std.sys.Fs.read_text("/work/.env")?
+        assert saved.starts_with("# project\nexport BLOODBATH_JEV_MODEL_PREP=~prep\nBLOODBATH_GROQ_JEV_MODEL_CODE=keep-this\n")
+        assert std.text.count(saved, "BLOODBATH_JEV_MODEL_PREP=") == 1u64
+        assert std.sys.Fs.read_text("/home/.env")?.starts_with("# global\nGROQ_MODEL='original'\nBLOODBATH_JEV_MODEL_CODE=lab/coder\n")
+        assert cfg.env_overrides.len() == 4u64
+        let loaded = Config.load_in("/home", true)?
+        assert loaded.jev_tier_models() == tiers && loaded.groq_jev_models.code == "keep-this"
+        assert loaded.groq_model == "original"
+    }
+}

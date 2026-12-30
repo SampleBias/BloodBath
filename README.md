@@ -68,7 +68,7 @@ Headless exit codes: `0` finished (or accepted under `--ut`), `1` error or rejec
 | Command | Purpose |
 | --- | --- |
 | `/menu` | Configure providers, API keys, models, Jev tiers, Blood LSP, docs, and memory |
-| `/model <id>` | Switch the active model |
+| `/model [id]` | Browse the active Groq or OpenRouter catalog, or set a model by ID |
 | `/provider <name>` | Switch between `groq`, `openrouter`, and `lmstudio` |
 | `/think <level>` | Set thinking effort (`default`, `low`, `medium`, `high`) |
 | `/jev <on\|off>` | Toggle Jev 4-tier routing |
@@ -85,6 +85,28 @@ Headless exit codes: `0` finished (or accepted under `--ut`), `1` error or rejec
 | `/lsp <on\|off>` | Toggle `blood lsp --stdio` |
 | `!` / `!<cmd>` | Enter shell mode or run a command with live output. Use `!cd` to change directories |
 | `exit` | Quit Blood Bath |
+
+## Choosing models and Jev tiers
+
+Open `/menu` and choose **2 Groq** or **3 OpenRouter**. Choose **2** for the direct model or **4** to pick a model for each Jev tier. **3** switches routing on or off independently of your choices.
+
+Jev walks through **prep** for planning and review, **code** for edits and tests, **code-hard** for complex changes, and **quick** for short requests. Each step shows the current model and the same searchable catalog. Enter a row number or a model ID to select it. Press **Enter** to keep a tier or type **q** to discard the entire edit. Blood Bath saves the choices together after the fourth tier.
+
+| In the picker | Action |
+| --- | --- |
+| `c` | Browse categories by number or name |
+| `b` / `t` / `a` | Show coding models, models with known tool support, or all models |
+| `/deepseek` / `/` | Search within the current list or clear the search |
+| `n` / `p` / `g 3` | Go forward, back, or to page 3 |
+| `i 3` | Inspect model 3, including its full ID, context and output limits |
+| `f` | Show free text models on OpenRouter |
+| `r` / `?` | Refresh the catalog or show picker help |
+
+The default order favors coding models with tool support and room for the configured context. It uses available coding scores and [OpenRouter’s Programming shortlist](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties). Choose **c → Programming** for OpenRouter’s own usage order. **b** also includes dedicated coding models outside that shortlist.
+
+Set `GROQ_API_KEY` to load [Groq’s active models](https://console.groq.com/docs/models). Blood Bath groups them locally using the returned metadata and model IDs. The picker keeps specialist models visible and warns before saving one without a chat endpoint.
+
+Lists are cached for six hours. If a refresh fails, the picker labels saved data, configured IDs or offline examples. You can still type a model ID.
 
 ## Configuration
 

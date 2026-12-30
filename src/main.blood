@@ -135,7 +135,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             continue
         }
         if trimmed == "/menu" || trimmed == "/settings" {
-            run_settings_menu(mut cfg, mut ctx, mut mem_opt, mut reader)
+            run_settings_menu(mut cfg, mut ctx, mut mem_opt, mut reader, mut ui.header)
             executor.cfg = cfg.clone()
             executor.ctx = ctx.clone()
             executor.memory = mem_opt.clone()
@@ -188,6 +188,12 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
             }
             apply_compaction_summary(mut conv, summary, 4u64)
             bloodbath.ui.print_success("Compacted conversation history.")
+            continue
+        }
+        if trimmed == "/model" {
+            let provider = cfg.llm_provider
+            choose_provider_model(mut cfg, provider, mut reader, mut ui.header)
+            executor.cfg = cfg.clone()
             continue
         }
         if trimmed.starts_with("/model ") {

@@ -145,41 +145,43 @@ pub fn format_env_value(value: str) -> str {
 
 /// Update or append `key=value` in a `.env` file while preserving comments and other keys.
 pub fn merge_env_file(path: str, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let formatted = format_env_value(value)
-    let new_line = "${key}=${formatted}"
-    let lines: Vec<str> = []
-    let replaced: bool = false
+    merge_env_values(path, [(key.clone(), value.clone())])?
+}
 
+/// A Jev edit updates several related keys together. Read and write each
+/// settings file once, preserving unrelated lines and existing export prefixes.
+priv fn merge_env_values(path: str, entries: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    let replaced: Set<str> = Set.new()
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if exists {
         let raw_bytes = std.sys.Fs.read(path)?
         let content = std.text.from_utf8_lossy(raw_bytes.view_of())
         for line in content.lines() {
-            let trimmed = line.trim()
-            if trimmed.is_empty() || trimmed.starts_with("#") {
-                lines.push(line.clone())
-                continue
-            }
-            let eq_pos = line.find("=") catch { std.NotFound { .. } => line.len() }
-            if eq_pos < line.len() {
-                let k = line[0u64..eq_pos].trim()
-                if k == key {
-                    lines.push(new_line.clone())
-                    replaced = true
-                    continue
-                }
+            let eq = line.find("=") catch { std.NotFound { .. } => line.len() }
+            if eq < line.len() {
+                let left = line[0u64..eq].trim()
+                let name = if left.starts_with("export ") { left[7u64..left.len()].trim() } else { left }
+                let found = for (key, value) in entries {
+                    if key == name {
+                        lines.push("${line[0u64..eq]}=${format_env_value(value)}")
+                        let _ = replaced.insert(key.clone())
+                        break true
+                    }
+                } else { false }
+                if found { continue }
             }
             lines.push(line.clone())
         }
     }
-    if !replaced {
-        if !lines.is_empty() {
-            let last = lines[lines.len() - 1u64]
-            if !last.trim().is_empty() {
-                lines.push("")
-            }
+    let appended = false
+    for (key, value) in entries {
+        if replaced.contains(key) { continue }
+        if !appended && !lines.is_empty() && !lines[lines.len() - 1u64].trim_view().is_empty() {
+            lines.push("")
         }
-        lines.push(new_line)
+        lines.push("${key}=${format_env_value(value)}")
+        appended = true
     }
     let out = std.text.join(lines, "\n")
     out.push("\n")
@@ -575,20 +577,35 @@ pub fn Config.set_groq_jev_routing(mut c: Config, enabled: bool) needs { std.sys
     c.groq_jev_routing = enabled
 }
 
+priv fn Config.persist_jev_models(
+    mut c: Config,
+    prefix: str,
+    models: bloodbath.client.TierModels,
+) -> bloodbath.client.TierModels needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let tiers = bloodbath.client.TierModels {
+        prep: models.prep.trim(), code: models.code.trim(),
+        code_hard: models.code_hard.trim(), quick: models.quick.trim(),
+    }
+    let entries: Vec<(str, str)> = [
+        ("${prefix}_PREP", tiers.prep.clone()), ("${prefix}_CODE", tiers.code.clone()),
+        ("${prefix}_CODE_HARD", tiers.code_hard.clone()), ("${prefix}_QUICK", tiers.quick.clone()),
+    ]
+    for (key, id) in entries {
+        if bloodbath.client.validate_model_id_syntax(id) is .Some(message) {
+            fail bloodbath.client.app_err("${key} · ${message}")
+        }
+    }
+    merge_env_values(c.global_env_file_path, entries)?
+    merge_env_values(c.env_file_path, entries)?
+    for (key, id) in entries {
+        c.env_overrides.insert(key.clone(), id.clone())
+    }
+    tiers
+}
+
 pub fn Config.set_groq_jev_models(mut c: Config, models: bloodbath.client.TierModels) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
-    if models.prep.trim().is_empty() || models.code.trim().is_empty() || models.code_hard.trim().is_empty() || models.quick.trim().is_empty() {
-        fail bloodbath.client.app_err("Groq Jev tier model IDs must not be empty.")
-    }
-    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_PREP", models.prep.trim())?
-    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_CODE", models.code.trim())?
-    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_CODE_HARD", models.code_hard.trim())?
-    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_QUICK", models.quick.trim())?
-    c.groq_jev_models = bloodbath.client.TierModels {
-        prep: models.prep.trim(),
-        code: models.code.trim(),
-        code_hard: models.code_hard.trim(),
-        quick: models.quick.trim(),
-    }
+    let tiers = c.persist_jev_models("BLOODBATH_GROQ_JEV_MODEL", models)?
+    c.groq_jev_models = tiers
 }
 
 pub fn Config.set_openrouter_api_key(mut c: Config, key: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
@@ -616,17 +633,11 @@ pub fn Config.set_jev_routing(mut c: Config, enabled: bool) needs { std.sys.Fs }
 }
 
 pub fn Config.set_jev_models(mut c: Config, models: bloodbath.client.TierModels) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
-    if models.prep.trim().is_empty() || models.code.trim().is_empty() || models.code_hard.trim().is_empty() || models.quick.trim().is_empty() {
-        fail bloodbath.client.app_err("Jev tier model IDs must not be empty.")
-    }
-    c.persist_env_key("BLOODBATH_JEV_MODEL_PREP", models.prep.trim())?
-    c.persist_env_key("BLOODBATH_JEV_MODEL_CODE", models.code.trim())?
-    c.persist_env_key("BLOODBATH_JEV_MODEL_CODE_HARD", models.code_hard.trim())?
-    c.persist_env_key("BLOODBATH_JEV_MODEL_QUICK", models.quick.trim())?
-    c.jev_model_prep = models.prep.trim()
-    c.jev_model_code = models.code.trim()
-    c.jev_model_code_hard = models.code_hard.trim()
-    c.jev_model_quick = models.quick.trim()
+    let tiers = c.persist_jev_models("BLOODBATH_JEV_MODEL", models)?
+    c.jev_model_prep = tiers.prep
+    c.jev_model_code = tiers.code
+    c.jev_model_code_hard = tiers.code_hard
+    c.jev_model_quick = tiers.quick
 }
 
 pub fn Config.apply_lm_studio_profile(

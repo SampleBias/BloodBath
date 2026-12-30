@@ -6,8 +6,10 @@ pub fn run_settings_menu(
     mut ctx: bloodbath.project.ProjectContext,
     mut mem: Option<MemoryStore>,
     mut reader: bloodbath.ui.StdinReader,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    mut header: bloodbath.ui.LaunchHeader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
     loop {
+        header.refresh()
         let prov = cfg.llm_provider.as_env_value()
         let model = cfg.active_model_id()
         let jev_str = if cfg.jev_enabled() { "on" } else { "off" }
@@ -41,9 +43,9 @@ pub fn run_settings_menu(
         } else if choice == "1" {
             menu_switch_provider(mut cfg, mut reader)
         } else if choice == "2" {
-            menu_configure_groq(mut cfg, mut reader)
+            menu_cloud_settings(mut cfg, .Groq, mut reader, mut header)
         } else if choice == "3" {
-            menu_configure_openrouter(mut cfg, mut reader)
+            menu_cloud_settings(mut cfg, .OpenRouter, mut reader, mut header)
         } else if choice == "4" {
             menu_configure_lm_studio(mut cfg, mut reader)
         } else if choice == "5" {
@@ -87,108 +89,135 @@ priv fn menu_switch_provider(mut cfg: Config, mut reader: bloodbath.ui.StdinRead
     }
 }
 
-priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.accent("Groq Settings")} (model: ${cfg.groq_model}, Jev: ${if cfg.groq_jev_routing { "on" } else { "off" }})\n")
-    bloodbath.ui.write_out_quiet("${bloodbath.ui.primary("  1. Set GROQ_API_KEY\n  2. Set Groq model (from catalog or custom)\n  3. Toggle Groq Jev routing\n  4. Set Groq Jev 4-tier models\n  0. Back\n")}")
-    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Groq [0-4]>") else { return }
-    let t = raw.trim()
-    if t == "1" {
-        if bloodbath.ui.prompt_line(mut reader, "Enter GROQ_API_KEY:") is .Some(key) && !key.trim().is_empty() {
-            let ok: bool = try { cfg.set_groq_api_key(key.trim())?; true } catch { std.sys.IoError { .. } => false }
-            if ok { bloodbath.ui.print_success("Saved GROQ_API_KEY and activated Groq.") }
-            else { bloodbath.ui.print_error("Failed to persist GROQ_API_KEY.") }
-        }
-    } else if t == "2" {
-        let catalog = match cfg.groq_api_key {
-            .Some(k) => try {
-                bloodbath.client.fetch_provider_catalog(GROQ_BASE_URL, k, cfg.cache_dir, bloodbath.client.CatalogOptions { cache_name: "groq_models.json" })?
-            } catch {
-                bloodbath.client.LlmError.RateLimited { .. }
-                | bloodbath.client.LlmError.ContextLengthExceeded { .. }
-                | bloodbath.client.LlmError.InvalidRequest { .. }
-                | bloodbath.client.LlmError.AuthFailed { .. }
-                | bloodbath.client.LlmError.ServerError { .. }
-                | bloodbath.client.LlmError.Transport { .. }
-                | bloodbath.client.LlmError.MalformedStream { .. } => bloodbath.client.default_groq_catalog()
-            }
-            .None => bloodbath.client.default_groq_catalog(),
-        }
-        let max_show = if catalog.len() > 12u64 { 12u64 } else { catalog.len() }
-        for i in 0u64..max_show {
-            bloodbath.ui.write_out_quiet("${bloodbath.ui.muted("  ${i + 1u64}. ${catalog[i].id} (ctx ${catalog[i].context_window})")}\n")
-        }
-        if bloodbath.ui.prompt_line(mut reader, "Pick number or enter model ID:") is .Some(ans) {
-            let chosen = resolve_catalog_pick(catalog, ans.trim())
-            if !chosen.is_empty() {
-                let ok: bool = try { cfg.set_groq_model(chosen)?; true } catch {
-                    std.sys.IoError { .. } => false,
-                    bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
-                }
-                if ok { bloodbath.ui.print_success("Groq model set to ${cfg.groq_model}.") }
+priv fn provider_name(provider: LlmProvider) -> str {
+    if provider is .Groq { "Groq" } else { "OpenRouter" }
+}
+
+priv fn provider_tiers(cfg: Config, provider: LlmProvider) -> bloodbath.client.TierModels {
+    if provider is .Groq { cfg.groq_jev_models.clone() } else { cfg.jev_tier_models() }
+}
+
+priv const JEV_TIERS: [bloodbath.client.JevTier; 4] = [.Prep, .Code, .CodeHard, .Quick]
+
+priv fn menu_cloud_settings(
+    mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+    let name = provider_name(provider)
+    let groq = provider is .Groq
+    let model = if groq { cfg.groq_model.clone() } else { cfg.openrouter_model.clone() }
+    let jev = if groq { cfg.groq_jev_routing } else { cfg.jev_routing }
+    let key_name = if groq { "GROQ_API_KEY" } else { "OPENROUTER_API_KEY" }
+    let menu = "\n${bloodbath.ui.accent("${name} settings")}   ${bloodbath.ui.muted("Jev ${if jev { "on" } else { "off" }}")}\n"
+    let width = if header.cols > 16u64 { header.cols - 1u64 } else { 88u64 }
+    menu.push("${bloodbath.ui.muted("Current")} ${bloodbath.ui.strong(bloodbath.ui.fit_label(model, width - 8u64))}\n")
+    for (key, label) in [("1", "Set ${key_name}"), ("2", "Choose model · coding first"),
+        ("3", "Toggle Jev routing"), ("4", "Choose Jev models · 4 tiers"), ("0", "Back")] {
+        menu.push("  ${bloodbath.ui.accent("${key}.")} ${bloodbath.ui.primary(label)}\n")
+        if key == "4" && (header.rows == 0u64 || header.rows >= header.pinned_rows + 13u64) {
+            let tiers = provider_tiers(cfg, provider)
+            for tier in JEV_TIERS {
+                let key_label = tier.label()
+                let pad = bloodbath.ui.repeat_str(" ", 10u64 - key_label.len())
+                let id = bloodbath.ui.fit_label(tier.model_for(tiers), width - 15u64)
+                menu.push("     ${bloodbath.ui.muted(key_label)}${pad}${bloodbath.ui.primary(id)}\n")
             }
         }
-    } else if t == "3" {
-        let next = !cfg.groq_jev_routing
-        let ok: bool = try { cfg.set_groq_jev_routing(next)?; true } catch { std.sys.IoError { .. } => false }
-        if ok { bloodbath.ui.print_success("Groq Jev routing: ${if next { "on" } else { "off" }}.") }
-    } else if t == "4" {
-        let prep = prompt_default(mut reader, "prep tier", cfg.groq_jev_models.prep)
-        let code = prompt_default(mut reader, "code tier", cfg.groq_jev_models.code)
-        let hard = prompt_default(mut reader, "code-hard tier", cfg.groq_jev_models.code_hard)
-        let quick = prompt_default(mut reader, "quick tier", cfg.groq_jev_models.quick)
-        let ok: bool = try {
-            cfg.set_groq_jev_models(bloodbath.client.TierModels { prep, code, code_hard: hard, quick })?
-            true
+    }
+    bloodbath.ui.write_out_quiet(menu)
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "${name} [0-4]>") else { return }
+    let choice = raw.trim_view()
+    if choice == "1" {
+        let .Some(key) = bloodbath.ui.prompt_line(mut reader, "Enter ${key_name}:") else { return }
+        if key.trim_view().is_empty() { return }
+        try {
+            if groq {
+                cfg.set_groq_api_key(key.trim())?
+            } else {
+                cfg.set_openrouter_api_key(key.trim())?
+                cfg.set_llm_provider(.OpenRouter)?
+            }
+            bloodbath.ui.print_success("Saved ${key_name} and activated ${name}.")
         } catch {
-            std.sys.IoError { .. } => false,
-            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+            std.sys.IoError { .. } => bloodbath.ui.print_error("Failed to persist ${key_name}."),
+            bloodbath.client.AppError { msg } => bloodbath.ui.print_error(msg),
         }
-        if ok { bloodbath.ui.print_success("Updated Groq Jev tier models.") }
+    } else if choice == "2" {
+        choose_provider_model(mut cfg, provider, mut reader, mut header)
+    } else if choice == "3" {
+        try {
+            if groq { cfg.set_groq_jev_routing(!jev)? } else { cfg.set_jev_routing(!jev)? }
+            bloodbath.ui.print_success("${name} Jev routing ${if jev { "off" } else { "on" }}.")
+        } catch {
+            std.sys.IoError { .. } => bloodbath.ui.print_error("Failed to save Jev routing."),
+        }
+    } else if choice == "4" {
+        choose_jev_models(mut cfg, provider, mut reader, mut header)
     }
 }
 
-priv fn menu_configure_openrouter(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.accent("OpenRouter Settings")} (model: ${cfg.openrouter_model}, Jev: ${if cfg.jev_routing { "on" } else { "off" }})\n")
-    bloodbath.ui.write_out_quiet("${bloodbath.ui.primary("  1. Set OPENROUTER_API_KEY\n  2. Set OpenRouter model\n  3. Toggle OpenRouter Jev routing\n  4. Set OpenRouter Jev 4-tier models\n  0. Back\n")}")
-    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "OpenRouter [0-4]>") else { return }
-    let t = raw.trim()
-    if t == "1" {
-        if bloodbath.ui.prompt_line(mut reader, "Enter OPENROUTER_API_KEY:") is .Some(key) && !key.trim().is_empty() {
-            let ok: bool = try { cfg.set_openrouter_api_key(key.trim())?; cfg.set_llm_provider(.OpenRouter)?; true } catch {
-                std.sys.IoError { .. } => false,
-                bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
-            }
-            if ok { bloodbath.ui.print_success("Saved OPENROUTER_API_KEY and activated OpenRouter.") }
+pub fn choose_provider_model(
+    mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+    if provider is .LmStudio {
+        bloodbath.ui.print_info("Use /model <id> for LM Studio.")
+        return
+    }
+    let name = provider_name(provider)
+    let current = if provider is .Groq { cfg.groq_model.clone() } else { cfg.openrouter_model.clone() }
+    bloodbath.ui.print_info("Loading ${name} models…")
+    let catalog = bloodbath.client.load_model_catalog(cfg, provider, false)
+    let .Some(model) = bloodbath.ui.pick_model(mut reader, mut header, cfg, provider, mut catalog, name, current) else { return }
+    if model == current { return }
+    try {
+        if provider is .Groq { cfg.set_groq_model(model)? } else { cfg.set_openrouter_model(model)? }
+        bloodbath.ui.print_success("${name} model set to ${model}.")
+    } catch {
+        std.sys.IoError { .. } => bloodbath.ui.print_error("Failed to save the ${name} model."),
+        bloodbath.client.AppError { msg } => bloodbath.ui.print_error(msg),
+    }
+}
+
+priv fn choose_jev_models(
+    mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+    let name = provider_name(provider)
+    bloodbath.ui.print_info("Loading ${name} models for Jev…")
+    let catalog = bloodbath.client.load_model_catalog(cfg, provider, false)
+    let tiers = provider_tiers(cfg, provider)
+    let changed = false
+    let step = 0u64
+    for tier in JEV_TIERS {
+        step += 1u64
+        let title = "${name}  Jev ${step}/4 · ${tier.label()}"
+        if header.cols == 0u64 || header.cols >= 68u64 {
+            title.push(match tier {
+                .Prep => " · planning and review",
+                .Code => " · edits and tests",
+                .CodeHard => " · complex changes",
+                .Quick => " · short requests",
+            })
         }
-    } else if t == "2" {
-        if bloodbath.ui.prompt_line(mut reader, "Enter OpenRouter model ID (current: ${cfg.openrouter_model}):") is .Some(m) && !m.trim().is_empty() {
-            if bloodbath.client.validate_model_id_syntax(m) is .Some(err) {
-                bloodbath.ui.print_error(err)
-            } else {
-                let ok: bool = try { cfg.set_openrouter_model(m.trim())?; true } catch {
-                    std.sys.IoError { .. } => false,
-                    bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
-                }
-                if ok { bloodbath.ui.print_success("OpenRouter model set to ${cfg.openrouter_model}.") }
-            }
+        let current = tier.model_for(tiers)
+        let .Some(next) = bloodbath.ui.pick_model(mut reader, mut header, cfg, provider, mut catalog, title, current) else {
+            bloodbath.ui.print_info("Jev edit cancelled. No changes saved.")
+            return
         }
-    } else if t == "3" {
-        let next = !cfg.jev_routing
-        let ok: bool = try { cfg.set_jev_routing(next)?; true } catch { std.sys.IoError { .. } => false }
-        if ok { bloodbath.ui.print_success("OpenRouter Jev routing: ${if next { "on" } else { "off" }}.") }
-    } else if t == "4" {
-        let prep = prompt_default(mut reader, "prep tier", cfg.jev_model_prep)
-        let code = prompt_default(mut reader, "code tier", cfg.jev_model_code)
-        let hard = prompt_default(mut reader, "code-hard tier", cfg.jev_model_code_hard)
-        let quick = prompt_default(mut reader, "quick tier", cfg.jev_model_quick)
-        let ok: bool = try {
-            cfg.set_jev_models(bloodbath.client.TierModels { prep, code, code_hard: hard, quick })?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+        if next == current { continue }
+        changed = true
+        match tier {
+            .Prep => tiers.prep = next,
+            .Code => tiers.code = next,
+            .CodeHard => tiers.code_hard = next,
+            .Quick => tiers.quick = next,
         }
-        if ok { bloodbath.ui.print_success("Updated OpenRouter Jev tier models.") }
+    }
+    if !changed { return }
+    try {
+        if provider is .Groq { cfg.set_groq_jev_models(tiers)? } else { cfg.set_jev_models(tiers)? }
+        bloodbath.ui.print_success("Updated ${name} Jev tier models.")
+    } catch {
+        std.sys.IoError { .. } => bloodbath.ui.print_error("Failed to save ${name} Jev models."),
+        bloodbath.client.AppError { msg } => bloodbath.ui.print_error(msg),
     }
 }
 
@@ -318,15 +347,4 @@ priv fn prompt_default(mut reader: bloodbath.ui.StdinReader, label: str, current
         .Some(v) if !v.trim().is_empty() => v.trim(),
         _ => current.clone(),
     }
-}
-
-priv fn resolve_catalog_pick(catalog: Vec<bloodbath.client.ModelInfo>, input: str) -> str {
-    if input.is_empty() {
-        return ""
-    }
-    let num_opt: Option<u64> = try { .Some(std.num.parse_u64(input)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-    if num_opt is .Some(n) && n >= 1u64 && n <= catalog.len() {
-        return catalog[n - 1u64].id.clone()
-    }
-    input.clone()
 }

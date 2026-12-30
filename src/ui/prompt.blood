@@ -38,7 +38,7 @@ pub fn prompt_line(mut reader: StdinReader, label: str) -> Option<str> needs { s
     reader.read_line()
 }
 
-priv fn fit_label(label: str, width: u64) -> str {
+pub fn fit_label(label: str, width: u64) -> str {
     if std.text.str_width(label) <= width {
         return label.clone()
     }
@@ -125,7 +125,7 @@ pub fn read_chat_prompt(
 pub fn display_help(cols: u64) needs { std.sys.Env, std.sys.Stdio } {
     let commands = [
         ("/menu", "Change settings",        "/status",  "Model and token usage"),
-        ("/model", "<id>  Change model",    "/compact", "Archive and summarize"),
+        ("/model", "[id]  Browse or set",    "/compact", "Archive and summarize"),
         ("/provider", "groq|openrouter|lmstudio", "/clear", "Clear conversation"),
         ("/think", "default|low|medium|high", "/index", "[refresh] file map"),
         ("/jev", "on|off  Auto routing",     "/docs",    "add <text> | clear"),

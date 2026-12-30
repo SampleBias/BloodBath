@@ -124,7 +124,8 @@ test "catalog parses OpenRouter models and caches to MemFs" {
         ],
     }
     provide { http.Client.Stub(move stub_cfg), std.sys.MemFs(), std.sys.Clock.Live } {
-        let models = fetch_provider_catalog("https://openrouter.ai/api/v1", "or-key", "/cache", CatalogOptions { cache_name: "openrouter.json", is_openrouter: true })?
+        let catalog = fetch_provider_catalog("https://openrouter.ai/api/v1", "or-key", "/cache", CatalogOptions { cache_name: "openrouter.json", is_openrouter: true })?
+        let models = catalog.models
         assert models.len() == 1u64
         assert find_model(models, "~openai/gpt-4o-mini") is .Some(m) && m.context_window == 128_000u32
         assert std.sys.Fs.exists("/cache/openrouter.json")?
@@ -187,4 +188,68 @@ test "request writer preserves exact chat and tool JSON, including escaping and 
     assert !simple.get_view("stream_options").is_some()
     assert !simple.get_view("tools").is_some()
     assert !simple.get_view("tool_choice").is_some()
+}
+
+test "OpenRouter joins Programming by ID, ranks coding tools first and caches lists independently" {
+    let models = r#"{"data":[
+      {"id":"aaa/chat","supported_parameters":["tools"]},
+      {"id":"zzz/coder","context_length":131072,"supported_parameters":["tools"]},
+      {"id":"xxx/editor","context_length":100000,"supported_parameters":["tools","reasoning"],"benchmarks":{"artificial_analysis":{"coding_agent_index":50}}},
+      {"id":"zzz/coder"},
+      {"id":"bad id"},
+      {"id":"disabled/coder","active":false},
+      {"id":"bbb/code-small","context_length":2048,"supported_parameters":["tools"]},
+      {"id":"embed/code","endpoints":["/api/v1/embeddings"],"architecture":{"output_modalities":["embeddings"]}}
+    ]}"#
+    let coding = r#"{"data":[{"id":"xxx/editor"},{"id":"gone/model"}]}"#
+    let stub = http.ClientStubConfig { routes: [
+        http.StubRoute { matcher: .Target { target: "/api/v1/models?output_modalities=all" }, reply: .Ok { status: 200u16, body: str_to_u8_vec(models) } },
+        http.StubRoute { matcher: .Target { target: "/api/v1/models?category=programming" }, reply: .Ok { status: 200u16, body: str_to_u8_vec(coding) } },
+    ] }
+    provide { http.Client.Stub(move stub), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, std.sys.FsSys } {
+        let cfg = bloodbath.Config.load_in("/home", false)?
+        let catalog = load_model_catalog(cfg, .OpenRouter, false)
+        assert catalog.source == "Live" && catalog.models.len() == 5u64
+        assert catalog.models[0u64].id == "xxx/editor" && catalog.models[0u64].programming_rank == 1u64
+        assert catalog.models[0u64].reasoning && catalog.models[0u64].coding_index == 50u64
+        assert catalog.models[1u64].id == "zzz/coder"
+        assert catalog.models[2u64].id == "bbb/code-small"
+        assert catalog.models[3u64].id == "aaa/chat"
+        assert !catalog.models[4u64].chat && catalog.models[4u64].category == "Embedding"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert std.sys.Fs.read_text("/home/cache/openrouter_models.json")? == models
+        assert std.sys.Fs.read_text("/home/cache/openrouter_programming.json")? == coding
+        let cached = load_model_catalog(cfg, .OpenRouter, false)
+        assert cached.source == "Cached" && cached.models == catalog.models
+        assert http.ClientStubCtrl.request_count() == 2u64
+        std.sys.Clock.sleep(std.time.seconds(21_601i64))
+        assert load_model_catalog(cfg, .OpenRouter, false).source == "Live"
+        assert http.ClientStubCtrl.request_count() == 4u64
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200u16, body: str_to_u8_vec("{bad") }))
+        let saved = load_model_catalog(cfg, .OpenRouter, true)
+        assert saved.source == "Saved" && saved.models == catalog.models
+        assert std.sys.Fs.read_text("/home/cache/openrouter_models.json")? == models
+    }
+}
+
+test "Groq catalog retains active audio and safety models behind coding and chat" {
+    let payload = r#"{"data":[{"id":"whisper-large-v3","active":true},{"id":"llama-guard-4"},{"id":"provider/chat","active":true},{"id":"openai/gpt-oss-120b","context_window":131072},{"id":"retired","active":false}]}"#
+    let stub = http.ClientStubConfig { routes: [
+        http.StubRoute { matcher: .Url { url: "https://api.groq.com/openai/v1/models" }, reply: .Ok { status: 200u16, body: str_to_u8_vec(payload) } },
+    ] }
+    provide { http.Client.Stub(move stub), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Env.Test, std.sys.FsSys } {
+        let cfg = bloodbath.Config.load_in("/data", false)?
+        let examples = load_model_catalog(cfg, .Groq, false)
+        assert examples.source == "Examples" && examples.notice.contains("GROQ_API_KEY")
+        assert http.ClientStubCtrl.request_count() == 0u64
+        cfg.groq_api_key = .Some("test-groq")
+        let catalog = load_model_catalog(cfg, .Groq, false)
+        assert catalog.models.len() == 4u64
+        assert catalog.models[0u64].is_coding() && catalog.models[0u64].tools == .Some(true)
+        assert catalog.models[1u64].category == "Chat" && catalog.models[1u64].tools.is_none()
+        assert catalog.models[2u64].category == "Safety"
+        assert !catalog.models[3u64].chat && catalog.models[3u64].category == "Audio"
+        assert http.ClientStubCtrl.requests()[0u64].headers.get("authorization") == .Some("Bearer test-groq")
+    }
 }

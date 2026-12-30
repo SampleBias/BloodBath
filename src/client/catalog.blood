@@ -7,6 +7,13 @@ priv const CACHE_TTL_SECS: i64 = 21_600i64
 pub struct ModelInfo {
     pub id: str,
     pub context_window: u32,
+    pub name: str = "",
+    pub category: str = "Chat",
+    pub chat: bool = true,
+    pub tools: Option<bool> = .None,
+    pub reasoning: bool = false,
+    pub programming_rank: u64 = 0u64,
+    pub coding_index: u64 = 0u64,
     pub max_completion_tokens: Option<u32> = .None,
     pub owned_by: str = "",
     pub prompt_price_per_m: Option<f64> = .None,
@@ -32,14 +39,78 @@ pub fn validate_model_id_syntax(model: str) -> Option<str> {
 
 pub fn default_groq_catalog() -> Vec<ModelInfo> {
     [
-        ModelInfo { id: "openai/gpt-oss-120b", context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
-        ModelInfo { id: "openai/gpt-oss-20b", context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
+        ModelInfo { id: "openai/gpt-oss-120b", category: "Coding", tools: .Some(true), reasoning: true, context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
+        ModelInfo { id: "openai/gpt-oss-20b", category: "Coding", tools: .Some(true), reasoning: true, context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
         ModelInfo { id: "moonshotai/kimi-k2-instruct", context_window: 131_072u32, max_completion_tokens: .Some(16_384u32), owned_by: "Moonshot" },
         ModelInfo { id: "qwen/qwen3-32b", context_window: 131_072u32, max_completion_tokens: .Some(40_960u32), owned_by: "Alibaba" },
         ModelInfo { id: "llama-3.3-70b-versatile", context_window: 131_072u32, max_completion_tokens: .Some(32_768u32), owned_by: "Meta" },
-        ModelInfo { id: "groq/compound", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
-        ModelInfo { id: "groq/compound-mini", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
+        ModelInfo { id: "groq/compound", category: "System", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
+        ModelInfo { id: "groq/compound-mini", category: "System", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
     ]
+}
+
+priv fn has_value(list: std.json.Value, value: str) -> bool {
+    if !list.is_array() { return false }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(v) && v.as_str_view() is .Some(s) && s == value { return true }
+    }
+    false
+}
+
+/// Prefer reported capabilities. Groq's models endpoint often has only IDs and
+/// limits, so its local labels deliberately leave unreported tool support unknown.
+priv fn model_features(mut m: ModelInfo, item: std.json.Value, is_openrouter: bool) {
+    let id = std.text.ascii_lower_str(m.id)
+    let groq_oss = !is_openrouter && (id == bloodbath.DEFAULT_GROQ_MODEL || id == bloodbath.DEFAULT_GROQ_FAST_MODEL)
+    if item.get_view("supported_parameters") is .Some(params) && params.is_array() {
+        m.tools = .Some(has_value(params, "tools"))
+        m.reasoning = has_value(params, "reasoning") || has_value(params, "reasoning_effort")
+    } else if json_field_bool(item, "supports_tools") is .Some(supports) {
+        m.tools = .Some(supports)
+    } else if groq_oss {
+        m.tools = .Some(true)
+    }
+    m.reasoning = m.reasoning || groq_oss || id.contains("reasoning") || id.contains("deepseek-r1")
+    if item.get_view("benchmarks") is .Some(scores) && scores.get_view("artificial_analysis") is .Some(aa) {
+        m.coding_index = json_field_u64(aa, "coding_agent_index") ?? 0u64
+    }
+    if item.get_view("endpoints") is .Some(paths) && paths.is_array() && paths.len() > 0u64 {
+        m.chat = has_value(paths, "/api/v1/chat/completions") || has_value(paths, "/v1/chat/completions")
+        if !m.chat && has_value(paths, "/api/v1/batches") { m.category = "Batch" }
+    }
+    if item.get_view("architecture") is .Some(arch) {
+        if arch.get_view("output_modalities") is .Some(outputs) && outputs.is_array() && outputs.len() > 0u64 && !has_value(outputs, "text") {
+            m.chat = false
+            for (key, label) in [("speech", "Audio"), ("transcription", "Audio"), ("audio", "Audio"),
+                ("image", "Image"), ("video", "Video"), ("embeddings", "Embedding"),
+                ("rerank", "Rerank"), ("decisions", "Decisions")] {
+                if has_value(outputs, key) { m.category = label.clone(); break }
+            }
+        } else if arch.get_view("input_modalities") is .Some(inputs) && has_value(inputs, "image") && m.chat {
+            m.category = "Vision"
+        }
+    }
+    if !is_openrouter && (id.contains("whisper") || id.contains("orpheus") || id.contains("-tts") || id.contains("speech")) {
+        m.chat = false
+        m.category = "Audio"
+    }
+    if !m.chat {
+        if m.category == "Chat" { m.category = "Other" }
+        m.tools = .Some(false)
+        return
+    }
+    let kind = std.text.ascii_lower_str(json_field_str(item, "category") ?? "")
+    if id.contains("guard") || id.contains("safety") || id.contains("moderation") {
+        m.category = "Safety"
+    } else if groq_oss || kind == "programming" || kind == "coding" || id.contains("coder")
+        || id.contains("codex") || id.contains("codestral") || id.contains("devstral")
+        || id.contains("-code") || id.contains("/code") || id.contains("coding") {
+        m.category = "Coding"
+    } else if id.starts_with("groq/compound") {
+        m.category = "System"
+    } else if m.reasoning {
+        m.category = "Reasoning"
+    }
 }
 
 pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
@@ -51,24 +122,21 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
     if !arr.is_array() {
         return models
     }
+    let seen: Set<str> = Set.new()
+    models.reserve(arr.len())
     for i in 0u64..arr.len() {
         let .Some(item) = arr.at_view(i) else { continue }
+        if json_field_bool(item, "active") == .Some(false) { continue }
         let .Some(id) = json_field_str(item, "id") else { continue }
-        if id.trim().is_empty() { continue }
-        let ctx = (json_field_u64(item, "context_length")
-            ?? json_field_u64(item, "context_window")
-            ?? 131_072u64).to_u32()
-        let max_out: Option<u32> = match json_field_u64(item, "max_completion_tokens") {
-            .Some(n) => .Some(n.to_u32()),
-            .None => match item.get_view("top_provider") {
-                .Some(tp) => match json_field_u64(tp, "max_completion_tokens") {
-                    .Some(n) => .Some(n.to_u32()),
-                    .None => .None,
-                }
-                .None => .None,
-            }
+        if id != id.trim_view() || validate_model_id_syntax(id).is_some() || !seen.insert(id.clone()) { continue }
+        let context = json_field_u64(item, "context_length") ?? json_field_u64(item, "context_window") ?? 0u64
+        let ctx = if context <= std.u32.MAX.to_u64() { context.to_u32() } else { 0u32 }
+        let max_tokens = json_field_u64(item, "max_completion_tokens")
+        if max_tokens.is_none() && item.get_view("top_provider") is .Some(tp) {
+            max_tokens = json_field_u64(tp, "max_completion_tokens")
         }
-        let owned_by = json_field_str(item, "owned_by") ?? (if is_openrouter { "OpenRouter" } else { "" })
+        let max_out: Option<u32> = if max_tokens is .Some(n) && n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+        let owned_by = json_field_str(item, "owned_by") ?? ""
         let prompt_m: Option<f64> = .None
         let comp_m: Option<f64> = .None
         if is_openrouter {
@@ -81,24 +149,27 @@ pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
                 }
             }
         }
-        models.push(ModelInfo {
+        let model = ModelInfo {
             id,
+            name: json_field_str(item, "name") ?? "",
             context_window: ctx,
             max_completion_tokens: max_out,
             owned_by,
             prompt_price_per_m: prompt_m,
             completion_price_per_m: comp_m,
-        })
+        }
+        model_features(mut model, item, is_openrouter)
+        models.push(move model)
     }
-    models.sort_by { a, b => a.id.cmp(b.id) }
+    // Keep the provider order until the Programming shortlist has been joined.
     models
 }
 
-priv fn read_fresh_cache(cache_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn read_cache(cache_path: str, allow_stale: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let st = std.sys.Fs.stat(cache_path) catch { std.sys.IoError { .. } => return .None }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let mod_s = st.modified.ns / 1_000_000_000i64
-    if now_s - mod_s > CACHE_TTL_SECS {
+    if !allow_stale && (mod_s > now_s || now_s - mod_s > CACHE_TTL_SECS) {
         return .None
     }
     let text = try { std.sys.Fs.read_text(cache_path)? } catch {
@@ -108,10 +179,31 @@ priv fn read_fresh_cache(cache_path: str) -> Option<str> needs { std.sys.Fs, std
     .Some(text)
 }
 
+/// OpenRouter use-case queries return separate, ranked shortlists. Never use
+/// their results to replace the full catalog or to guess missing category tags.
+pub const OPENROUTER_CATEGORIES: [str; 12] = [
+    "programming", "roleplay", "marketing", "marketing/seo", "technology", "science",
+    "translation", "legal", "finance", "health", "trivia", "academia",
+]
+
+pub fn is_openrouter_category(name: str) -> bool {
+    for category in OPENROUTER_CATEGORIES {
+        if category == name { return true }
+    }
+    false
+}
+
 pub struct CatalogOptions {
     pub cache_name: str,
     pub is_openrouter: bool = false,
     pub force_refresh: bool = false,
+    pub category: str = "",
+}
+
+pub struct ModelCatalog {
+    pub models: Vec<ModelInfo>,
+    pub source: str,
+    pub notice: str = "",
 }
 
 pub fn fetch_provider_catalog(
@@ -119,32 +211,43 @@ pub fn fetch_provider_catalog(
     api_key: str,
     cache_dir: str,
     options: CatalogOptions,
-) -> Vec<ModelInfo> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let cache_path = std.path.join_in(std.path.host_flavor(), cache_dir, options.cache_name)
+) -> ModelCatalog needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let name = options.cache_name.clone()
+    let query = if options.is_openrouter { "?output_modalities=all" } else { "" }
+    if !options.category.is_empty() {
+        if !options.is_openrouter || !is_openrouter_category(options.category) {
+            fail LlmError.InvalidRequest { status: 400u16, msg: "Unknown catalog category." }
+        }
+        name = "openrouter_${options.category.replace("/", "_")}.json"
+        query = "?category=${options.category.replace("/", "%2F")}"
+    }
+    let cache_path = std.path.join_in(std.path.host_flavor(), cache_dir, name)
     if !options.force_refresh {
-        if read_fresh_cache(cache_path) is .Some(cached) {
+        if read_cache(cache_path, false) is .Some(cached) {
             let parsed = parse_models_json(cached, options.is_openrouter)
             if !parsed.is_empty() {
-                return parsed
+                return ModelCatalog { models: parsed, source: "Cached" }
             }
         }
     }
-    let url = "${base_url}/models"
-    let req = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout.default())
-    if !api_key.trim().is_empty() {
-        req = try { req.with_bearer(api_key)? } catch {
-            _ => fail LlmError.Transport { msg: "Invalid API key header" }
+    let fresh = try {
+        if base_url == bloodbath.GROQ_BASE_URL && api_key.trim_view().is_empty() {
+            fail LlmError.AuthFailed { status: 401u16, msg: "Set GROQ_API_KEY to load the live catalog." }
+        }
+        download_catalog("${base_url}/models${query}", api_key, options.is_openrouter)?
+    } catch {
+        err => {
+            // A failed refresh must leave a previously usable list available.
+            if read_cache(cache_path, true) is .Some(cached) {
+                let saved = parse_models_json(cached, options.is_openrouter)
+                if !saved.is_empty() {
+                    return ModelCatalog { models: saved, source: "Saved", notice: "Refresh failed. Showing saved models." }
+                }
+            }
+            fail err
         }
     }
-    let resp = try { http.Client.execute(req)? } catch {
-        e => fail LlmError.Transport { msg: "Catalog fetch failed: ${e}" }
-    }
-    let tb = std.bytes.Bytes.from_vec(move resp.body)
-    let body = tb.to_str() ?? ""
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        fail classify_http_error(resp.status, body, extract_rate_limits(resp.headers))
-    }
+    let (models, body) = fresh
     let _saved: bool = try {
         std.sys.Fs.make_dir_all(cache_dir)?
         std.sys.Fs.write_atomic(cache_path, body)?
@@ -152,7 +255,32 @@ pub fn fetch_provider_catalog(
     } catch {
         std.sys.IoError { .. } => false
     }
-    parse_models_json(body, options.is_openrouter)
+    ModelCatalog { models, source: "Live" }
+}
+
+priv fn download_catalog(url: str, api_key: str, is_openrouter: bool) -> (Vec<ModelInfo>, str) needs { http.Client } fails { LlmError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 4_000u64, total_ms: 12_000u64 })
+    if !api_key.trim_view().is_empty() {
+        req = try { req.with_bearer(api_key.trim_view())? } catch {
+            _ => fail LlmError.Transport { msg: "Invalid API key header" }
+        }
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail LlmError.Transport { msg: "Catalog fetch failed: ${e}" }
+    }
+    let tb = std.bytes.Bytes.from_vec(move resp.body)
+    let body = std.bytes.Bytes.into_str(move tb) catch {
+        std.Malformed { .. } => fail LlmError.MalformedStream { msg: "Invalid catalog encoding." }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail classify_http_error(resp.status, body, extract_rate_limits(resp.headers))
+    }
+    let models = parse_models_json(body, is_openrouter)
+    if models.is_empty() {
+        fail LlmError.MalformedStream { msg: "No valid models in the provider response." }
+    }
+    (models, body)
 }
 
 pub fn find_model(catalog: Vec<ModelInfo>, id: str) -> Option<ModelInfo> {
@@ -171,4 +299,107 @@ pub fn strip_alias_prefix(model: str) -> str {
     } else {
         model.clone()
     }
+}
+
+/// Coding combines the provider's Programming shortlist and dedicated code
+/// models. Other tool-capable chat models follow, with specialized APIs last.
+pub fn ModelInfo.is_coding(m: ModelInfo) -> bool {
+    m.chat && (m.programming_rank > 0u64 || m.category == "Coding")
+}
+
+priv fn model_priority(m: ModelInfo, budget: u64) -> u64 {
+    if !m.chat { return 10u64 }
+    if m.category == "Safety" { return 9u64 }
+    if m.tools == .Some(false) { return 8u64 }
+    let tier = if m.is_coding() { 0u64 } else { 4u64 }
+    if m.context_window > 0u32 && m.context_window.to_u64() < budget { tier += 2u64 }
+    if m.tools.is_none() { tier += 1u64 }
+    tier
+}
+
+priv fn rank_models(mut models: Vec<ModelInfo>, budget: u64) {
+    models.sort_by { a, b =>
+        let x = model_priority(a, budget)
+        let y = model_priority(b, budget)
+        if x != y { x.cmp(y) }
+        else if a.coding_index != b.coding_index { b.coding_index.cmp(a.coding_index) }
+        else if a.programming_rank != b.programming_rank {
+            let ai = if a.programming_rank == 0u64 { std.u64.MAX } else { a.programming_rank }
+            let bi = if b.programming_rank == 0u64 { std.u64.MAX } else { b.programming_rank }
+            ai.cmp(bi)
+        } else { a.id.cmp(b.id) }
+    }
+}
+
+pub fn openrouter_category(cfg: bloodbath.Config, category: str, refresh: bool) -> ModelCatalog needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let opts = CatalogOptions {
+        cache_name: "openrouter_models.json", is_openrouter: true, force_refresh: refresh, category: category.clone(),
+    }
+    fetch_provider_catalog(bloodbath.OPENROUTER_BASE_URL, cfg.openrouter_api_key ?? "", cfg.cache_dir, opts)?
+}
+
+priv fn fallback_models(cfg: bloodbath.Config, provider: bloodbath.LlmProvider) -> Vec<ModelInfo> {
+    if provider is .Groq { return default_groq_catalog() }
+    let models: Vec<ModelInfo> = []
+    let seen: Set<str> = Set.new()
+    for id in [cfg.openrouter_model.clone(), cfg.jev_model_prep.clone(), cfg.jev_model_code.clone(), cfg.jev_model_code_hard.clone(), cfg.jev_model_quick.clone()] {
+        if validate_model_id_syntax(id).is_some() || !seen.insert(id.clone()) { continue }
+        let m = ModelInfo { id: id.clone(), context_window: 0u32 }
+        model_features(mut m, std.json.Value.Null, true)
+        models.push(move m)
+    }
+    models
+}
+
+/// Load once for a direct selection or an entire four-tier Jev edit.
+pub fn load_model_catalog(cfg: bloodbath.Config, provider: bloodbath.LlmProvider, refresh: bool) -> ModelCatalog needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let catalog = try {
+        if provider is .OpenRouter {
+            openrouter_category(cfg, "", refresh)?
+        } else {
+            let opts = CatalogOptions { cache_name: "groq_models.json", force_refresh: refresh }
+            fetch_provider_catalog(bloodbath.GROQ_BASE_URL, cfg.groq_api_key ?? "", cfg.cache_dir, opts)?
+        }
+    } catch {
+        err => {
+            let note = if provider is .Groq && cfg.groq_api_key.is_none() {
+                "Set GROQ_API_KEY for the full catalog."
+            } else if err is .AuthFailed { .. } {
+                "Check the API key. Live catalog unavailable."
+            } else {
+                "Live catalog unavailable. Press r to retry."
+            }
+            let source = if provider is .Groq { "Examples" } else { "Configured" }
+            ModelCatalog { models: fallback_models(cfg, provider), source, notice: note }
+        }
+    }
+    if provider is .OpenRouter && catalog.source != "Configured" {
+        let programming: Option<ModelCatalog> = try { .Some(openrouter_category(cfg, "programming", refresh)?) } catch {
+            err => {
+                if catalog.notice.is_empty() {
+                    catalog.notice = if err is .RateLimited { .. } {
+                        "Programming rate limited. Using model metadata."
+                    } else {
+                        "Programming unavailable. Using model metadata."
+                    }
+                }
+                .None
+            }
+        }
+        if programming is .Some(list) {
+            let ranks: Map<str, u64> = Map.new()
+            for i in 0u64..list.models.len() {
+                ranks.insert(list.models[i].id.clone(), i + 1u64)
+            }
+            for i in 0u64..catalog.models.len() {
+                let rank = ranks.get_cloned(catalog.models[i].id) ?? 0u64
+                catalog.models[i].programming_rank = rank
+            }
+            if !list.notice.is_empty() && catalog.notice.is_empty() {
+                catalog.notice = "Using a saved Programming shortlist."
+            }
+        }
+    }
+    rank_models(mut catalog.models, cfg.context_token_budget.to_u64() + cfg.max_completion_tokens.to_u64())
+    catalog
 }

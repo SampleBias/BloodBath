@@ -1,0 +1,360 @@
+/// One numbered, searchable catalog for both provider models and Jev tiers.
+namespace bloodbath.ui
+
+priv struct ModelList {
+    filter: str = "All",
+    query: str = "",
+    page: u64 = 0u64,
+    matches: Vec<u64> = [],
+    ranks: Map<str, u64> = Map.new(),
+    notice: str = "",
+}
+
+priv fn model_label(model: bloodbath.client.ModelInfo) -> str {
+    if model.programming_rank > 0u64 { "Programming" } else { model.category.clone() }
+}
+
+priv fn matches_filter(list: ModelList, model: bloodbath.client.ModelInfo) -> bool {
+    if list.filter == "All" { return true }
+    if list.filter == "Coding" { return model.is_coding() }
+    if list.filter == "Tools" { return model.chat && model.tools == .Some(true) }
+    if list.filter == "Free" {
+        return model.chat && (model.id.ends_with(":free") || (model.prompt_price_per_m == .Some(0.0) && model.completion_price_per_m == .Some(0.0)))
+    }
+    if list.filter == "Reasoning" { return model.reasoning && model.chat }
+    if list.filter == "programming" { return model.programming_rank > 0u64 }
+    if !list.ranks.is_empty() { return list.ranks.contains(model.id) }
+    model.category == list.filter
+}
+
+priv fn contains_folded(text: str, query: str) -> bool {
+    try { let _ = std.text.find_fold_from(text, query, 0u64)?; true } catch { std.NotFound { .. } => false }
+}
+
+/// Numbers refer to this exact ordering, even after filtering or changing pages.
+priv fn ModelList.rebuild(mut list: ModelList, models: Vec<bloodbath.client.ModelInfo>) {
+    list.page = 0u64
+    let found: Vec<u64> = Vec.with_capacity(models.len())
+    for i in 0u64..models.len() {
+        let m = models[i]
+        if !matches_filter(list, m) { continue }
+        if list.query.is_empty() || contains_folded(m.id, list.query) || contains_folded(m.name, list.query)
+            || contains_folded(m.owned_by, list.query) || contains_folded(model_label(m), list.query) {
+            found.push(i)
+        }
+    }
+    if list.filter == "programming" {
+        found.sort_by_key { idx => models[idx].programming_rank }
+    } else if !list.ranks.is_empty() {
+        found.sort_by_key { idx => list.ranks.get_cloned(models[idx].id) ?? std.u64.MAX }
+    }
+    list.matches = found
+}
+
+priv fn category_names(provider: bloodbath.LlmProvider, models: Vec<bloodbath.client.ModelInfo>) -> Vec<str> {
+    let names: Vec<str> = []
+    if provider is .OpenRouter {
+        for name in bloodbath.client.OPENROUTER_CATEGORIES { names.push(name.clone()) }
+    } else {
+        for m in models {
+            if !names.contains(m.category) { names.push(m.category.clone()) }
+        }
+        if !names.contains("Reasoning") && models.any({ m => m.reasoning }) { names.push("Reasoning") }
+    }
+    names
+}
+
+priv fn category_label(category: str) -> str {
+    if category == "marketing/seo" { return "Marketing/SEO" }
+    if category.is_empty() { return "All" }
+    "${std.text.ascii_upper_str(category[0u64..1u64].clone())}${category[1u64..category.len()]}"
+}
+
+priv fn page_size(header: LaunchHeader) -> u64 {
+    let space = if header.rows == 0u64 { 17u64 } else if header.rows > header.pinned_rows {
+        header.rows - header.pinned_rows
+    } else { 0u64 }
+    if space <= 7u64 { 1u64 } else { std.num.min<u64>(space - 7u64, 20u64) }
+}
+
+priv fn available_width(header: LaunchHeader) -> u64 {
+    if header.cols == 0u64 { 88u64 } else { header.cols - 1u64 }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let label = fit_label(text, width)
+    let size = std.text.str_width(label)
+    if size < width { "${label}${repeat_str(" ", width - size)}" } else { label }
+}
+
+priv fn model_capability(m: bloodbath.client.ModelInfo) -> str {
+    if !m.chat { return "no chat" }
+    match m.tools {
+        .Some(true) => "tools",
+        .Some(false) => "no tools",
+        .None => "unknown",
+    }
+}
+
+priv struct ModelRow {
+    key: str = "#",
+    id: str = "Model ID",
+    category: str = "Category",
+    tools: str = "Tools",
+    context: str = "Context",
+}
+
+priv fn model_row(number: u64, m: bloodbath.client.ModelInfo, current: str, category: str) -> ModelRow {
+    let marker = if m.id == current { "*" } else { " " }
+    let tools = if !m.chat { "no chat" } else {
+        match m.tools { .Some(true) => "yes", .Some(false) => "no", .None => "unknown" }
+    }
+    ModelRow {
+        key: "${marker}${number}.",
+        id: m.id.clone(),
+        category: if category.is_empty() { model_label(m) } else { category.clone() },
+        tools,
+        context: if m.context_window == 0u32 { "—" } else { format_tokens_short(m.context_window.to_u64()) },
+    }
+}
+
+/// Column labels and values share a layout. Leave room for at least part of
+/// the ID in a split terminal. The info command always reveals the full ID.
+priv fn ModelRow.render(row: ModelRow, width: u64) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let prefix = pad_right(row.key, if width >= 40u64 { 6u64 } else { 5u64 })
+    let suffix: str = ""
+    if width >= 30u64 {
+        let cols = if width >= 62u64 { 13u64 } else if width >= 38u64 { 11u64 } else { 8u64 }
+        let label = if cols < 11u64 && row.category == "Programming" { "Prog." } else { row.category.clone() }
+        suffix.push("  ${pad_right(label, cols)}")
+    }
+    if width >= 60u64 { suffix.push("  ${pad_right(row.tools, 7u64)}") }
+    if width >= 72u64 { suffix.push("  ${pad_right(row.context, 7u64)}") }
+    let used = std.text.str_width(prefix) + std.text.str_width(suffix)
+    if width <= used { return "${primary(fit_label("${row.key} ${row.id}", width))}\n" }
+    let id = pad_right(row.id, width - used)
+    if row.key == "#" { return "${muted("${prefix}${id}${suffix}")}\n" }
+    let main = if row.key.starts_with("*") { strong(id) } else { primary(id) }
+    "${accent(prefix)}${main}${muted(suffix)}\n"
+}
+
+priv fn ModelList.display(list: ModelList, catalog: bloodbath.client.ModelCatalog, header: LaunchHeader,
+    title: str, current: str) needs { std.sys.Env, std.sys.Stdio } {
+    let width = available_width(header)
+    let size = page_size(header)
+    let count = list.matches.len()
+    let start = list.page * size
+    let end = std.num.min<u64>(start + size, count)
+    let page = if count == 0u64 { 0u64 } else { list.page + 1u64 }
+    let pages = (count + size - 1u64) / size
+    let caption = "${title}  ·  ${catalog.source}"
+    let menu = if std.text.str_width(caption) <= width { "\n${accent(caption)}\n" } else { "\n${accent(fit_label(title, width))}\n" }
+    menu.push("${muted("Current ")}${strong(fit_label(current, if width > 8u64 { width - 8u64 } else { 1u64 }))}\n")
+    let label = if list.filter == "All" && width >= 48u64 { "All · coding first" } else { category_label(list.filter) }
+    let query = if list.query.is_empty() { "" } else { " /${list.query}" }
+    let noun = if count == 1u64 { "model" } else { "models" }
+    let stats = if width >= 30u64 { "${count} ${noun}  ${page}/${pages}" } else { "${page}/${pages}" }
+    let len = if width > stats.len() + 2u64 { width - stats.len() - 2u64 } else { 1u64 }
+    menu.push("${strong(pad_right("${label}${query}", len))}  ${muted(stats)}\n")
+    let info = if list.notice.is_empty() { catalog.notice.clone() } else { list.notice.clone() }
+    if !info.is_empty() { menu.push("${accent(fit_label(info, width))}\n") }
+    let category = if list.ranks.is_empty() { "" } else { label.clone() }
+    let columns = ModelRow {}
+    menu.push(columns.render(width))
+    for i in start..end {
+        let row = model_row(i + 1u64, catalog.models[list.matches[i]], current, category)
+        menu.push(row.render(width))
+    }
+    if count == 0u64 { menu.push("${muted(fit_label("No matches. Use a for all.", width))}\n") }
+    let keys = if width >= 78u64 { "n/p pages  c categories  b coding  /search  a all  r refresh  i # info  ? help" }
+        else if width >= 58u64 { "n/p pages  c categories  b coding  /search  a all  ? help" }
+        else if width >= 43u64 { "n/p  c categories  b coding  /search  a  ?" }
+        else { "n/p  c categories  /find  a  ?" }
+    let prompt = if width >= 47u64 { "Pick # or ID  ·  Enter keep  ·  q cancel › " }
+        else { "# or ID · Enter keep · q quit › " }
+    menu.push("${muted(fit_label(keys, width))}\n${accent(fit_label(prompt, width))}")
+    write_out_quiet(menu)
+}
+
+priv fn parse_number(input: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(input)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn choose_category(mut reader: StdinReader, provider: bloodbath.LlmProvider, catalog: bloodbath.client.ModelCatalog,
+    header: LaunchHeader, arg: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let names = category_names(provider, catalog.models)
+    let input = arg.trim()
+    if input.is_empty() {
+        let title = if provider is .OpenRouter { "OpenRouter · use cases" } else { "Groq · local categories" }
+        let menu = "\n${strong(title)}\n"
+        let space = available_width(header)
+        let cols = if space >= 60u64 { 3u64 } else if space >= 32u64 { 2u64 } else { 1u64 }
+        let width = std.num.min<u64>(space / cols, 26u64)
+        for i in 0u64..names.len() {
+            let entry = "${i + 1u64}. ${category_label(names[i])}"
+            menu.push(primary(pad_right(entry, width)))
+            if (i + 1u64) % cols == 0u64 || i + 1u64 == names.len() { menu.push("\n") }
+        }
+        menu.push(muted(if provider is .OpenRouter { "b Coding  t Tools  f Free  a All" } else { "b Coding  t Tools  a All" }))
+        write_out_quiet("${menu}\n")
+        let .Some(raw) = prompt_line(mut reader, "Category # or name ›") else { return .None }
+        input = raw.trim()
+    }
+    let low = std.text.ascii_lower_str(input)
+    if low.is_empty() || low == "0" || low == "q" { return .None }
+    if low == "a" || low == "all" { return .Some("All") }
+    if low == "b" || low == "coding" { return .Some("Coding") }
+    if low == "t" || low == "tools" { return .Some("Tools") }
+    if provider is .OpenRouter && (low == "f" || low == "free") { return .Some("Free") }
+    if parse_number(low) is .Some(n) && n > 0u64 && n <= names.len() { return .Some(names[n - 1u64].clone()) }
+    for name in names {
+        if std.text.eq_fold(name, low) { return .Some(name.clone()) }
+    }
+    .Some("")
+}
+
+priv fn ModelList.select_category(mut list: ModelList, cfg: bloodbath.Config, provider: bloodbath.LlmProvider,
+    catalog: bloodbath.client.ModelCatalog, category: str, refresh: bool = false) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if category.is_empty() {
+        list.notice = "Unknown category. Use c to list categories."
+        return
+    }
+    let ranks: Map<str, u64> = Map.new()
+    // Only the Programming list is needed on first open. Fetch other OpenRouter
+    // use cases on demand, joining by ID so we always select from the full list.
+    if provider is .OpenRouter && category != "programming" && bloodbath.client.is_openrouter_category(category) {
+        let result = bloodbath.client.openrouter_category(cfg, category, refresh) catch {
+            e => {
+                // The catalog may have changed order or shrunk during refresh.
+                if refresh { list.rebuild(catalog.models) }
+                list.notice = if e is .RateLimited { .. } { "Category rate limited. Try again later." } else { "Category unavailable. Try again later." }
+                return
+            }
+        }
+        list.notice = result.notice
+        for i in 0u64..result.models.len() { ranks.insert(result.models[i].id.clone(), i + 1u64) }
+    }
+    list.ranks = ranks
+    if !refresh { list.query = "" }
+    list.filter = category.clone()
+    list.rebuild(catalog.models)
+}
+
+priv fn show_model_info(mut reader: StdinReader, model: bloodbath.client.ModelInfo) needs { std.sys.Env, std.sys.Stdio } {
+    let ctx = if model.context_window == 0u32 { "unknown" } else { "${model.context_window}" }
+    let tokens = if model.max_completion_tokens is .Some(n) { "${n}" } else { "unknown" }
+    let info = "\n${strong(model.id)}\n"
+    if !model.name.is_empty() {
+        let name = model.name.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        info.push("${primary(name)}\n")
+    }
+    info.push("${accent(model_label(model))}  ·  ${model_capability(model)}\n")
+    info.push("Context ${ctx}  ·  Output ${tokens}\n")
+    if model.reasoning { info.push("Reasoning available\n") }
+    if model.programming_rank > 0u64 { info.push("OpenRouter Programming #${model.programming_rank}\n") }
+    if model.coding_index > 0u64 { info.push("Coding agent index ${model.coding_index}\n") }
+    if !model.chat { info.push("No chat endpoint for this model.\n") }
+    write_out_quiet(info)
+    let _ = prompt_line(mut reader, "Enter to return ›")
+}
+
+priv fn show_picker_help(mut reader: StdinReader, provider: bloodbath.LlmProvider) needs { std.sys.Env, std.sys.Stdio } {
+    let options = "  # or model ID   Select\n  /text or /      Search or reset\n  n / p / g 3     Next, prev, page 3\n  c               Categories\n  b / t / a       Coding, tools, all\n"
+    if provider is .OpenRouter { options.push("  f               Free text models\n") }
+    options.push("  i 3             Inspect model 3\n  r               Refresh catalog\n  Enter / q       Keep, cancel edit\n")
+    write_out_quiet("\n${strong("Model picker")}\n${primary(options)}")
+    let _ = prompt_line(mut reader, "Enter to return ›")
+}
+
+priv fn numeric_choice(input: str) -> bool {
+    let start = if input.starts_with("-") || input.starts_with("+") { 1u64 } else { 0u64 }
+    for i in start..input.len() {
+        if !std.text.is_ascii_digit(input.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ModelList.index_for(list: ModelList, value: str) -> Option<u64> {
+    if parse_number(value) is .Some(i) && i > 0u64 && i <= list.matches.len() { return .Some(list.matches[i - 1u64]) }
+    .None
+}
+
+/// A blank line keeps the current choice. EOF and q abandon the entire edit.
+pub fn pick_model(
+    mut reader: StdinReader,
+    mut header: LaunchHeader,
+    cfg: bloodbath.Config,
+    provider: bloodbath.LlmProvider,
+    mut catalog: bloodbath.client.ModelCatalog,
+    title: str,
+    current: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, http.Client } {
+    let list = ModelList {}
+    list.rebuild(catalog.models)
+    loop {
+        header.refresh()
+        let size = page_size(header)
+        let last = if list.matches.is_empty() { 0u64 } else { (list.matches.len() - 1u64) / size }
+        list.page = std.num.min<u64>(list.page, last)
+        list.display(catalog, header, title, current)
+        list.notice = ""
+        let .Some(raw) = reader.read_line() else { return .None }
+        let input = raw.trim()
+        let cmd = std.text.ascii_lower_str(input)
+        if cmd.is_empty() { return .Some(current.clone()) }
+        if cmd == "q" || cmd == "0" || cmd == "cancel" { return .None }
+        if cmd == "n" || cmd == "next" {
+            if list.page < last { list.page += 1u64 } else { list.notice = "Last page." }
+        } else if cmd == "p" || cmd == "prev" {
+            if list.page > 0u64 { list.page -= 1u64 } else { list.notice = "First page." }
+        } else if cmd.starts_with("g ") {
+            if parse_number(cmd[2u64..cmd.len()].trim_view()) is .Some(n) && n > 0u64 && n <= last + 1u64 {
+                list.page = n - 1u64
+            } else { list.notice = "Invalid page." }
+        } else if cmd == "?" || cmd == "help" {
+            show_picker_help(mut reader, provider)
+        } else if cmd.starts_with("i ") {
+            if list.index_for(cmd[2u64..cmd.len()].trim_view()) is .Some(i) {
+                show_model_info(mut reader, catalog.models[i])
+            } else { list.notice = "Invalid model number." }
+        } else if cmd == "c" || cmd.starts_with("c ") {
+            let arg = if cmd.len() > 2u64 { cmd[2u64..cmd.len()].trim() } else { "" }
+            if choose_category(mut reader, provider, catalog, header, arg) is .Some(category) {
+                list.select_category(cfg, provider, catalog, category)
+            }
+        } else if cmd == "a" || cmd == "all" || cmd == "b" || cmd == "t" || (cmd == "f" && provider is .OpenRouter) {
+            let filter = if cmd == "b" { "Coding" } else if cmd == "t" { "Tools" } else if cmd == "f" { "Free" } else { "All" }
+            list.select_category(cfg, provider, catalog, filter)
+        } else if cmd.starts_with("/") {
+            list.query = input[1u64..input.len()].trim()
+            list.rebuild(catalog.models)
+        } else if cmd == "r" || cmd == "refresh" {
+            print_info("Refreshing model catalog…")
+            catalog = bloodbath.client.load_model_catalog(cfg, provider, true)
+            let category = list.filter.clone()
+            list.select_category(cfg, provider, catalog, category, true)
+        } else {
+            let (id, chat) = if list.index_for(input) is .Some(i) {
+                (catalog.models[i].id.clone(), catalog.models[i].chat)
+            } else {
+                if numeric_choice(input) || cmd == "i" || cmd == "g" || cmd == "f" {
+                    list.notice = "Invalid model number. Use ? for help."
+                    continue
+                }
+                if bloodbath.client.validate_model_id_syntax(input) is .Some(err) {
+                    list.notice = err
+                    continue
+                }
+                // Preserve manual aliases while checking known endpoints.
+                let known = bloodbath.client.find_model(catalog.models, input)
+                (input.clone(), if known is .Some(m) { m.chat } else { true })
+            }
+            if !chat {
+                print_warning("This model has no chat endpoint. Blood Bath needs chat completions.")
+                let .Some(confirm) = prompt_line(mut reader, "Save anyway? [y/N]") else { return .None }
+                if !std.text.eq_fold(confirm.trim_view(), "y") { continue }
+            }
+            return .Some(id)
+        }
+    }
+}
