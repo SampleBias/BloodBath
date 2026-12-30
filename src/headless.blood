@@ -1,0 +1,96 @@
+/// Headless `bloodbath run` report contract (schema=1) and exit code definitions.
+namespace bloodbath
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1u32
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR_OR_REJECTED: u8 = 1u8
+pub const EXIT_USAGE_OR_CONFIG: u8 = 2u8
+pub const EXIT_BLOCKED: u8 = 3u8
+
+pub struct RunReport {
+    pub schema: u32 = REPORT_SCHEMA_VERSION,
+    pub task: str,
+    pub role: AgentRole,
+    pub ut: bool,
+    pub model: str,
+    pub provider: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub rounds: u32 = 0u32,
+    pub prompt_tokens: u32 = 0u32,
+    pub completion_tokens: u32 = 0u32,
+    pub cached_tokens: u32 = 0u32,
+    pub elapsed_ms: u64 = 0u64,
+    pub response: str = "",
+    pub error: Option<str> = .None,
+    pub gates: Option<GatesReport> = .None,
+    pub qc: Option<QcAssessment> = .None,
+}
+
+pub fn RunReport.to_json(r: RunReport) -> std.json.Value {
+    let o = std.json.object()
+    o.push("schema", std.json.Value.from_u64(r.schema.to_u64()))
+    o.push("task", bloodbath.client.json_str_val(r.task))
+    o.push("role", bloodbath.client.json_str_val(r.role.as_str()))
+    o.push("ut", bloodbath.client.json_bool_val(r.ut))
+    o.push("provider", bloodbath.client.json_str_val(r.provider))
+    o.push("model", bloodbath.client.json_str_val(r.model))
+    o.push("status", bloodbath.client.json_str_val(r.status))
+    o.push("exit_code", std.json.Value.from_u64(r.exit_code.to_u64()))
+    o.push("rounds", std.json.Value.from_u64(r.rounds.to_u64()))
+    o.push("prompt_tokens", std.json.Value.from_u64(r.prompt_tokens.to_u64()))
+    o.push("completion_tokens", std.json.Value.from_u64(r.completion_tokens.to_u64()))
+    o.push("cached_tokens", std.json.Value.from_u64(r.cached_tokens.to_u64()))
+    o.push("elapsed_ms", std.json.Value.from_u64(r.elapsed_ms))
+    o.push("response", bloodbath.client.json_str_val(r.response))
+    if r.error is .Some(e) {
+        o.push("error", bloodbath.client.json_str_val(e))
+    }
+    if r.gates is .Some(gr) {
+        let g_vals: Vec<std.json.Value> = []
+        for g in gr.outcomes {
+            let go = std.json.object()
+            go.push("name", bloodbath.client.json_str_val(g.name))
+            go.push("command", bloodbath.client.json_str_val(g.command))
+            go.push("passed", bloodbath.client.json_bool_val(g.passed))
+            go.push("exit_code", std.json.Value.from_i64(g.exit_code.to_i64()))
+            go.push("elapsed_ms", std.json.Value.from_u64(g.elapsed_ms))
+            g_vals.push(go.finish())
+        }
+        let gro = std.json.object()
+        gro.push("all_passed", bloodbath.client.json_bool_val(gr.all_passed))
+        gro.push("outcomes", bloodbath.client.json_list(g_vals))
+        o.push("gates", gro.finish())
+    }
+    if r.qc is .Some(qa) {
+        let f_vals: Vec<std.json.Value> = []
+        for f in qa.findings {
+            let fo = std.json.object()
+            fo.push("severity", bloodbath.client.json_str_val(f.severity.as_str()))
+            fo.push("category", bloodbath.client.json_str_val(f.category.as_str()))
+            fo.push("location", bloodbath.client.json_str_val(f.location))
+            fo.push("detail", bloodbath.client.json_str_val(f.detail))
+            f_vals.push(fo.finish())
+        }
+        let qo = std.json.object()
+        qo.push("verdict", bloodbath.client.json_str_val(qa.verdict.as_str()))
+        qo.push("score", std.json.Value.from_i64(qa.score.to_i64()))
+        qo.push("reason", bloodbath.client.json_str_val(qa.reason))
+        qo.push("summary", bloodbath.client.json_str_val(qa.summary))
+        qo.push("findings", bloodbath.client.json_list(f_vals))
+        o.push("qc", qo.finish())
+    }
+    o.finish()
+}
+
+pub fn write_run_report(path: str, report: RunReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        let ps = parent.to_owned()
+        if !ps.is_empty() {
+            std.sys.Fs.make_dir_all(ps)?
+        }
+    }
+    let body = "${report.to_json().encode()}\n"
+    std.sys.Fs.write_atomic(path, body)?
+}

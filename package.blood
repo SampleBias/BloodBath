@@ -1,0 +1,17 @@
+Package {
+    name: "bloodbath"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodbath.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "ansi", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

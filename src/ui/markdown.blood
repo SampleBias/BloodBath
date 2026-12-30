@@ -1,0 +1,142 @@
+/// Streaming all-red Markdown terminal renderer for Blood Bath assistant replies.
+namespace bloodbath.ui
+
+pub struct MarkdownStream {
+    pub pending_line: str = "",
+    pub in_code_fence: bool = false,
+    pub code_lang: str = "",
+}
+
+pub fn MarkdownStream.new() -> MarkdownStream {
+    MarkdownStream {}
+}
+
+pub fn MarkdownStream.push_chunk(mut ms: MarkdownStream, chunk: str) needs { std.sys.Env, std.sys.Stdio } {
+    for i in 0u64..chunk.len() {
+        let b = chunk.byte(i)
+        if b == '\n' {
+            let line = ms.pending_line.clone()
+            ms.pending_line = ""
+            let rendered = ms.render_line(line)
+            write_out_quiet("${rendered}\n")
+        } else if b != '\r' {
+            ms.pending_line.push(chunk[i..(i + 1u64)])
+        }
+    }
+}
+
+pub fn MarkdownStream.finish(mut ms: MarkdownStream) needs { std.sys.Env, std.sys.Stdio } {
+    if !ms.pending_line.is_empty() {
+        let line = ms.pending_line.clone()
+        ms.pending_line = ""
+        let rendered = ms.render_line(line)
+        write_out_quiet("${rendered}\n")
+    }
+    if ms.in_code_fence {
+        ms.in_code_fence = false
+        write_out_quiet("${red_deep("└────────────────────────────────────────────")}\n")
+    }
+}
+
+/// Render a single Markdown line exclusively in Blood Bath's all-red palette.
+pub fn MarkdownStream.render_line(mut ms: MarkdownStream, line: str) -> str needs { std.sys.Env } {
+    let trimmed = line.trim()
+    if trimmed.starts_with("```") {
+        if !ms.in_code_fence {
+            ms.in_code_fence = true
+            ms.code_lang = trimmed[3u64..trimmed.len()].trim()
+            let label = if ms.code_lang.is_empty() { "code" } else { ms.code_lang.clone() }
+            return red_deep("┌─ ${label} ────────────────────────────────────")
+        } else {
+            ms.in_code_fence = false
+            ms.code_lang = ""
+            return red_deep("└────────────────────────────────────────────")
+        }
+    }
+    if ms.in_code_fence {
+        return "${red_deep("│ " )}${red_blood(line)}"
+    }
+    if trimmed.starts_with("### ") {
+        return red_crimson_bold(trimmed[4u64..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("## ") {
+        return red_bright(trimmed[3u64..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("# ") {
+        return red_bright("▌ ${trimmed[2u64..trimmed.len()]}")
+    }
+    if trimmed.starts_with("> ") {
+        return "${red_deep("┃ ")}${red_dim(trimmed[2u64..trimmed.len()].clone())}"
+    }
+    if trimmed == "---" || trimmed == "***" {
+        return red_deep("─────────────────────────────────────────────────────────────────────────")
+    }
+    render_inline_markdown(line)
+}
+
+pub fn render_inline_markdown(line: str) -> str needs { std.sys.Env } {
+    if !color_enabled() {
+        return line.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let plain: str = ""
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '`' {
+            let close = find_byte_from(line, '`', i + 1u64)
+            if close < line.len() {
+                if !plain.is_empty() {
+                    out.push(red_crimson(plain))
+                    plain = ""
+                }
+                let code = line[(i + 1u64)..close].clone()
+                out.push(red_warn(code))
+                i = close + 1u64
+                continue
+            }
+        }
+        if b == '*' && i + 1u64 < line.len() && line.byte(i + 1u64) == '*' {
+            let close = find_double_star(line, i + 2u64)
+            if close < line.len() {
+                if !plain.is_empty() {
+                    out.push(red_crimson(plain))
+                    plain = ""
+                }
+                let bold_text = line[(i + 2u64)..close].clone()
+                out.push(red_bright(bold_text))
+                i = close + 2u64
+                continue
+            }
+        }
+        let dec = std.text.decode_char(line, i)
+        plain.push(line[i..(i + dec.len)])
+        i += dec.len
+    }
+    if !plain.is_empty() {
+        out.push(red_crimson(plain))
+    }
+    out
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn find_double_star(s: str, start: u64) -> u64 {
+    let i = start
+    while i + 1u64 < s.len() {
+        if s.byte(i) == '*' && s.byte(i + 1u64) == '*' {
+            return i
+        }
+        i += 1u64
+    }
+    s.len()
+}

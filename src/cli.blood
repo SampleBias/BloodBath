@@ -1,0 +1,122 @@
+/// Command-line argument parser for Blood Bath.
+namespace bloodbath
+
+pub const CLI_USAGE: str = "Usage:\n  bloodbath                       Start the interactive session\n  bloodbath run [OPTIONS] [TASK]  Run one task without prompts\n  bloodbath --version | --help\n\nRun options:\n  TASK              Task text; read from stdin when omitted or \"-\"\n  --ut              Run through the lifecycle: gates, independent verifier, QC decision\n  --role <ROLE>     implementer (default) or verifier\n  --model <ID>      Override the active provider's model for this run\n  --max-rounds <N>  Tool-round limit for each turn\n  --report <PATH>   Write a JSON run report\n\nRun exit codes: 0 finished (with --ut: accepted), 1 agent error (with --ut: rejected),\n2 usage or configuration error, 3 blocked (--ut only)"
+
+@derive(std.Eq)
+pub struct RunArgs {
+    pub task: Option<str> = .None,
+    pub ut: bool = false,
+    pub role: AgentRole = .Implementer,
+    pub model: Option<str> = .None,
+    pub max_rounds: Option<u32> = .None,
+    pub report: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub enum CliCommand {
+    Interactive,
+    Version,
+    Help,
+    Run { args: RunArgs },
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliError {
+    pub msg: str,
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliCommand fails { CliError } {
+    if args.is_empty() {
+        return .Interactive
+    }
+    let first = args[0u64]
+    if first == "--version" || first == "-V" {
+        return .Version
+    }
+    if first == "--help" || first == "-h" {
+        return .Help
+    }
+    if first == "run" {
+        return parse_run(args)?
+    }
+    if first.starts_with("-") {
+        fail CliError { msg: "unknown option `${first}`" }
+    }
+    .Interactive
+}
+
+priv fn take_flag_value(args: Vec<str>, mut idx: u64, flag: str) -> str fails { CliError } {
+    idx += 1u64
+    if idx >= args.len() {
+        fail CliError { msg: "${flag} requires a value" }
+    }
+    let val = args[idx]
+    if val.starts_with("--") {
+        fail CliError { msg: "${flag} requires a value" }
+    }
+    val.clone()
+}
+
+priv fn set_task(mut run: RunArgs, task: str) fails { CliError } {
+    if run.task.is_some() {
+        fail CliError { msg: "give the task as one argument (quote it) or on stdin" }
+    }
+    run.task = .Some(task.clone())
+}
+
+priv fn parse_run(args: Vec<str>) -> CliCommand fails { CliError } {
+    let run = RunArgs {}
+    let positional_only: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if positional_only {
+            set_task(mut run, arg.clone())?
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+        } else if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg == "--ut" {
+            run.ut = true
+        } else if arg == "--role" {
+            let name = take_flag_value(args, mut i, "--role")?
+            let .Some(role) = AgentRole.parse(name) else {
+                fail CliError { msg: "unknown role `${name}`; use implementer or verifier" }
+            }
+            run.role = role
+        } else if arg == "--model" {
+            let model = take_flag_value(args, mut i, "--model")?
+            if model.trim().is_empty() {
+                fail CliError { msg: "--model requires a model ID" }
+            }
+            run.model = .Some(model)
+        } else if arg == "--max-rounds" {
+            let raw = take_flag_value(args, mut i, "--max-rounds")?
+            let parsed = try { std.num.parse_u64(raw.trim())? } catch {
+                _ => fail CliError { msg: "--max-rounds needs a positive integer, got `${raw}`" }
+            }
+            if parsed == 0u64 || parsed > 1_000_000u64 {
+                fail CliError { msg: "--max-rounds needs a positive integer, got `${raw}`" }
+            }
+            run.max_rounds = .Some(parsed.to_u32())
+        } else if arg == "--report" {
+            let path = take_flag_value(args, mut i, "--report")?
+            run.report = .Some(path)
+        } else if arg == "-" {
+            // stdin task
+        } else if arg.starts_with("-") {
+            fail CliError { msg: "unknown option `${arg}`" }
+        } else {
+            set_task(mut run, arg.clone())?
+        }
+        i += 1u64
+    }
+    if run.ut && run.role != .Implementer {
+        fail CliError { msg: "--ut runs the implementer; it cannot be combined with --role verifier" }
+    }
+    .Run { args: run }
+}

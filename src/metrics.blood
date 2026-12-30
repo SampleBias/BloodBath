@@ -1,0 +1,54 @@
+/// Append-only JSONL metrics ledger for turns, routes, compactions, and UT lifecycle events.
+namespace bloodbath
+
+@derive(std.Eq)
+pub struct MetricsRecorder {
+    pub path: Option<str> = .None,
+    pub session_id: str,
+}
+
+pub fn MetricsRecorder.new(path: Option<str>, session_id: str) -> MetricsRecorder {
+    MetricsRecorder { path: path.clone(), session_id: session_id.clone() }
+}
+
+pub fn MetricsRecorder.record_event(
+    r: MetricsRecorder,
+    kind: str,
+    model: str,
+    rounds: u32 = 0u32,
+    prompt_tokens: u32 = 0u32,
+    completion_tokens: u32 = 0u32,
+    cached_tokens: u32 = 0u32,
+    elapsed_ms: u64 = 0u64,
+    detail: str = "",
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(file_path) = r.path else { return }
+    let obj = std.json.object()
+    obj.push("ts", bloodbath.client.json_str_val(std.time.format_rfc3339(std.sys.Clock.wall())))
+    obj.push("session_id", bloodbath.client.json_str_val(r.session_id))
+    obj.push("kind", bloodbath.client.json_str_val(kind))
+    obj.push("model", bloodbath.client.json_str_val(model))
+    obj.push("rounds", std.json.Value.from_u64(rounds.to_u64()))
+    obj.push("prompt_tokens", std.json.Value.from_u64(prompt_tokens.to_u64()))
+    obj.push("completion_tokens", std.json.Value.from_u64(completion_tokens.to_u64()))
+    obj.push("cached_tokens", std.json.Value.from_u64(cached_tokens.to_u64()))
+    obj.push("elapsed_ms", std.json.Value.from_u64(elapsed_ms))
+    if !detail.is_empty() {
+        obj.push("detail", bloodbath.client.json_str_val(detail))
+    }
+    let line = "${obj.finish().encode()}\n"
+    let _ok: bool = try {
+        if std.path.parent_view_in(std.path.host_flavor(), file_path) is .Some(parent) {
+            let ps = parent.to_owned()
+            if !ps.is_empty() {
+                std.sys.Fs.make_dir_all(ps)?
+            }
+        }
+        let fd = std.sys.Fs.open(file_path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

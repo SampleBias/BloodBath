@@ -1,0 +1,231 @@
+/// Tool JSON schemas for all 22 Blood Bath tools and role-based filtering.
+namespace bloodbath.tools
+
+priv fn schema_prop(prop_type: str, desc: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bloodbath.client.json_str_val(prop_type))
+    o.push("description", bloodbath.client.json_str_val(desc))
+    o.finish()
+}
+
+priv fn schema_str_array_prop(desc: str) -> std.json.Value {
+    let items = std.json.object()
+    items.push("type", bloodbath.client.json_str_val("string"))
+    let o = std.json.object()
+    o.push("type", bloodbath.client.json_str_val("array"))
+    o.push("items", items.finish())
+    o.push("description", bloodbath.client.json_str_val(desc))
+    o.finish()
+}
+
+priv fn schema_enum_prop(values: Vec<str>, desc: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bloodbath.client.json_str_val("string"))
+    o.push("enum", bloodbath.client.json_str_list(values))
+    o.push("description", bloodbath.client.json_str_val(desc))
+    o.finish()
+}
+
+priv fn schema_obj(props: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", bloodbath.client.json_str_val("object"))
+    o.push("properties", props)
+    if !required.is_empty() {
+        o.push("required", bloodbath.client.json_str_list(required))
+    }
+    o.finish()
+}
+
+priv fn mk_tool(name: str, description: str, parameters: std.json.Value) -> bloodbath.client.Tool {
+    bloodbath.client.Tool {
+        tool_type: "function",
+        function: bloodbath.client.FunctionDef {
+            name: name.clone(),
+            description: description.clone(),
+            parameters: parameters.clone(),
+        },
+    }
+}
+
+/// Return all 22 tool schemas for Blood Bath (NO Mesh tools).
+pub fn get_all_tools() -> Vec<bloodbath.client.Tool> {
+    let tools: Vec<bloodbath.client.Tool> = []
+
+    // 1. read_file
+    let p1 = std.json.object()
+    p1.push("file_path", schema_prop("string", "Root-relative or absolute path to read."))
+    p1.push("start_line", schema_prop("integer", "1-based start line (inclusive)."))
+    p1.push("end_line", schema_prop("integer", "1-based end line (inclusive)."))
+    p1.push("outline", schema_prop("boolean", "When true, return only top-level Blood/code symbol headers with line numbers."))
+    p1.push("symbol", schema_prop("string", "Find and return the definition block of a named function/struct/enum/service/layer."))
+    p1.push("force_reread", schema_prop("boolean", "Bypass the unchanged-file read cache."))
+    tools.push(mk_tool("read_file", "Read a file (full, line range, Blood symbol outline, or named symbol definition).", schema_obj(p1.finish(), ["file_path"])))
+
+    // 2. read_multiple_files
+    let p2 = std.json.object()
+    p2.push("file_paths", schema_str_array_prop("List of root-relative or absolute file paths to read."))
+    p2.push("outline", schema_prop("boolean", "Return symbol outlines instead of full bodies."))
+    tools.push(mk_tool("read_multiple_files", "Read several files in one round.", schema_obj(p2.finish(), ["file_paths"])))
+
+    // 3. create_file
+    let p3 = std.json.object()
+    p3.push("file_path", schema_prop("string", "Target path for the file to create or overwrite."))
+    p3.push("content", schema_prop("string", "Full file content."))
+    tools.push(mk_tool("create_file", "Create or overwrite a file, automatically creating parent directories.", schema_obj(p3.finish(), ["file_path", "content"])))
+
+    // 4. create_multiple_files
+    let item4_props = std.json.object()
+    item4_props.push("file_path", schema_prop("string", "File path"))
+    item4_props.push("content", schema_prop("string", "File content"))
+    let item4 = schema_obj(item4_props.finish(), ["file_path", "content"])
+    let files4 = std.json.object()
+    files4.push("type", bloodbath.client.json_str_val("array"))
+    files4.push("items", item4)
+    files4.push("description", bloodbath.client.json_str_val("Array of {file_path, content} objects."))
+    let p4 = std.json.object()
+    p4.push("files", files4.finish())
+    tools.push(mk_tool("create_multiple_files", "Create or overwrite multiple files in one call.", schema_obj(p4.finish(), ["files"])))
+
+    // 5. edit_file
+    let p5 = std.json.object()
+    p5.push("file_path", schema_prop("string", "Path to the existing file to edit."))
+    p5.push("old_text", schema_prop("string", "Exact text to replace (omit only when using start_line/end_line)."))
+    p5.push("new_text", schema_prop("string", "Replacement text."))
+    p5.push("replace_all", schema_prop("boolean", "Replace all occurrences of old_text instead of requiring a unique match."))
+    p5.push("start_line", schema_prop("integer", "Optional 1-based start line for line-range replacement."))
+    p5.push("end_line", schema_prop("integer", "Optional 1-based end line (inclusive) for line-range replacement."))
+    tools.push(mk_tool("edit_file", "Make a targeted replacement inside an existing file.", schema_obj(p5.finish(), ["file_path", "new_text"])))
+
+    // 6. execute_bash_command
+    let p6 = std.json.object()
+    p6.push("command", schema_prop("string", "Shell command to execute via /bin/sh -c."))
+    p6.push("timeout_secs", schema_prop("integer", "Optional timeout in seconds (default 120, max 600)."))
+    tools.push(mk_tool("execute_bash_command", "Execute a shell command in the current working directory and return exit status, stdout, and stderr.", schema_obj(p6.finish(), ["command"])))
+
+    // 7. run_blood
+    let p7 = std.json.object()
+    p7.push("subcommand", schema_enum_prop(
+        ["check", "lint", "test", "build", "run", "map", "show", "guide", "pkg", "rewrite", "new", "init"],
+        "Blood CLI subcommand to run.",
+    ))
+    p7.push("extra_args", schema_str_array_prop("Additional CLI flags and positional arguments for blood."))
+    p7.push("use_json", schema_prop("boolean", "Pass --json to blood for structured diagnostics (default true for check/lint)."))
+    p7.push("timeout_secs", schema_prop("integer", "Optional timeout in seconds (default 180)."))
+    tools.push(mk_tool("run_blood", "Run the Blood toolchain (`blood check|lint|test|build|run|map|show|guide|pkg`) with structured diagnostic summaries.", schema_obj(p7.finish(), ["subcommand"])))
+
+    // 8. explain_blood_diagnostic
+    let p8 = std.json.object()
+    p8.push("code", schema_prop("string", "Blood diagnostic code or topic (e.g. moved_read_param, view_escapes, unhandled_failure, missing_provider, ownership, effects, traps)."))
+    tools.push(mk_tool("explain_blood_diagnostic", "Explain a Blood compiler diagnostic code or language guide topic using the installed Blood toolchain.", schema_obj(p8.finish(), ["code"])))
+
+    // 9. blood_metadata
+    let p9 = std.json.object()
+    p9.push("include_lock", schema_prop("boolean", "Include pinned dependency versions from package.lock."))
+    tools.push(mk_tool("blood_metadata", "Inspect the Blood project manifest (`package.blood` / `workspace.blood`), dependencies, capabilities, and grants.", schema_obj(p9.finish(), [])))
+
+    // 10. blood_project_snapshot
+    let p10 = std.json.object()
+    p10.push("max_symbols", schema_prop("integer", "Maximum outline symbols to display (default 80)."))
+    tools.push(mk_tool("blood_project_snapshot", "Return a compact architectural snapshot of the Blood project: manifest, outline symbols, hotspots, and git status.", schema_obj(p10.finish(), [])))
+
+    // 11. blood_lsp_query
+    let p11 = std.json.object()
+    p11.push("operation", schema_enum_prop(
+        ["hover", "definition", "references", "document_symbols", "workspace_symbols", "diagnostics"],
+        "LSP query operation against `blood lsp --stdio` (with automatic `blood map/show` fallback).",
+    ))
+    p11.push("file_path", schema_prop("string", "Target `.blood` file path (required for file-scoped queries)."))
+    p11.push("line", schema_prop("integer", "1-based line number (for hover/definition/references)."))
+    p11.push("column", schema_prop("integer", "1-based column number (for hover/definition/references)."))
+    p11.push("query", schema_prop("string", "Symbol search query (for workspace_symbols or fallback lookup)."))
+    tools.push(mk_tool("blood_lsp_query", "Query `blood lsp --stdio` for hover types, definitions, references, symbols, or diagnostics.", schema_obj(p11.finish(), ["operation"])))
+
+    // 12. read_project_index
+    let p12 = std.json.object()
+    tools.push(mk_tool("read_project_index", "Read the root `index.md` project map (or build an in-memory preview when absent).", schema_obj(p12.finish(), [])))
+
+    // 13. generate_project_index
+    let p13 = std.json.object()
+    p13.push("force", schema_prop("boolean", "Overwrite an existing non-generated index.md."))
+    p13.push("include_contents", schema_prop("boolean", "Include the generated index text in the tool response."))
+    tools.push(mk_tool("generate_project_index", "Generate or refresh root `index.md` for the Blood project.", schema_obj(p13.finish(), [])))
+
+    // 14. list_memory
+    let p14 = std.json.object()
+    tools.push(mk_tool("list_memory", "List persistent project memory entries (`MEMORY.md`, `topics/`, `transcripts/`).", schema_obj(p14.finish(), [])))
+
+    // 15. read_memory
+    let p15 = std.json.object()
+    p15.push("entry_id", schema_prop("string", "Memory entry ID from `list_memory`, such as `MEMORY.md` or `topics/build.md`."))
+    tools.push(mk_tool("read_memory", "Read a persistent project memory entry.", schema_obj(p15.finish(), ["entry_id"])))
+
+    // 16. search_memory
+    let p16 = std.json.object()
+    p16.push("pattern", schema_prop("string", "Regex or text pattern to search across project memory."))
+    p16.push("max_hits", schema_prop("integer", "Maximum matches to return (default 25)."))
+    tools.push(mk_tool("search_memory", "Search across `MEMORY.md`, topic notes, and session transcripts.", schema_obj(p16.finish(), ["pattern"])))
+
+    // 17. enhanced_grep
+    let p17 = std.json.object()
+    p17.push("pattern", schema_prop("string", "Regex or literal pattern to search for."))
+    p17.push("path", schema_prop("string", "Directory or file to search (defaults to project root)."))
+    p17.push("include_ext", schema_prop("string", "Optional file extension filter without dot, e.g. `blood` or `md`."))
+    p17.push("case_insensitive", schema_prop("boolean", "Ignore ASCII case when matching."))
+    p17.push("literal", schema_prop("boolean", "Treat pattern as a literal substring instead of regex."))
+    p17.push("context_lines", schema_prop("integer", "Context lines before and after each match (0-5)."))
+    p17.push("max_results", schema_prop("integer", "Maximum matches to return (default 50)."))
+    tools.push(mk_tool("enhanced_grep", "Search project files with regex/literal matching, extension filters, and surrounding context.", schema_obj(p17.finish(), ["pattern"])))
+
+    // 18. google_search
+    let p18 = std.json.object()
+    p18.push("query", schema_prop("string", "Web search query (requires SERPAPI_KEY)."))
+    p18.push("num_results", schema_prop("integer", "Number of results (1-10, default 5)."))
+    tools.push(mk_tool("google_search", "Search the web via SerpAPI when SERPAPI_KEY is configured.", schema_obj(p18.finish(), ["query"])))
+
+    // 19. create_project_structure
+    let p19 = std.json.object()
+    p19.push("base_dir", schema_prop("string", "Base directory relative to project root (default `.`)."))
+    p19.push("directories", schema_str_array_prop("List of relative directory paths to create."))
+    let f19_props = std.json.object()
+    f19_props.push("path", schema_prop("string", "Relative file path"))
+    f19_props.push("content", schema_prop("string", "File content"))
+    let f19_arr = std.json.object()
+    f19_arr.push("type", bloodbath.client.json_str_val("array"))
+    f19_arr.push("items", schema_obj(f19_props.finish(), ["path", "content"]))
+    f19_arr.push("description", bloodbath.client.json_str_val("Optional files to create."))
+    p19.push("files", f19_arr.finish())
+    tools.push(mk_tool("create_project_structure", "Scaffold directories and files for a Blood package or workspace.", schema_obj(p19.finish(), [])))
+
+    // 20. get_current_todo_items
+    let p20 = std.json.object()
+    p20.push("file_path", schema_prop("string", "Optional TODO markdown path (default `TODO.md`)."))
+    tools.push(mk_tool("get_current_todo_items", "List unchecked and completed tasks from `TODO.md`.", schema_obj(p20.finish(), [])))
+
+    // 21. mark_todo_complete
+    let p21 = std.json.object()
+    p21.push("item_text", schema_prop("string", "Substring matching the unchecked `- [ ]` task to mark done."))
+    p21.push("file_path", schema_prop("string", "Optional TODO markdown path (default `TODO.md`)."))
+    tools.push(mk_tool("mark_todo_complete", "Atomically mark a matching `- [ ]` item in `TODO.md` as `- [x]` under an advisory lock.", schema_obj(p21.finish(), ["item_text"])))
+
+    // 22. run_independent_review
+    let p22 = std.json.object()
+    p22.push("task", schema_prop("string", "Task description to verify against the current git diff and Blood gates."))
+    p22.push("focus", schema_prop("string", "Optional specific areas or invariants the verifier should audit."))
+    tools.push(mk_tool("run_independent_review", "Spawn an isolated read-only Verifier subprocess to audit the current changes and return a 100-point QC score and findings.", schema_obj(p22.finish(), ["task"])))
+
+    tools
+}
+
+pub fn get_tools_for_role(role: bloodbath.AgentRole) -> Vec<bloodbath.client.Tool> {
+    let all = get_all_tools()
+    if role is .Implementer {
+        return all
+    }
+    let filtered: Vec<bloodbath.client.Tool> = []
+    for t in all {
+        if bloodbath.is_verifier_tool(t.function.name) {
+            filtered.push(t.clone())
+        }
+    }
+    filtered
+}

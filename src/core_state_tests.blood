@@ -1,0 +1,110 @@
+namespace bloodbath
+
+test "config parses dotenv, quotes values safely, and merges keys in place" {
+    let parsed = parse_dotenv_str("# comment\nGROQ_MODEL=openai/gpt-oss-120b\nexport BLOODBATH_LLM_PROVIDER=\"openrouter\"\nQUOTED='hello world'\n")
+    assert parsed.get_view("GROQ_MODEL") is .Some(v) && v.to_owned() == "openai/gpt-oss-120b"
+    assert parsed.get_view("BLOODBATH_LLM_PROVIDER") is .Some(v) && v.to_owned() == "openrouter"
+    assert parsed.get_view("QUOTED") is .Some(v) && v.to_owned() == "hello world"
+    assert format_env_value("plain-value") == "plain-value"
+    assert format_env_value("has space") == "\"has space\""
+    assert format_env_value("a\"b") == "\"a\\\"b\""
+}
+
+test "config reasoning effort and thinking indicator match model families" {
+    assert model_supports_thinking_levels("openai/gpt-oss-120b")
+    assert !model_supports_thinking_levels("qwen/qwen3-32b")
+    assert model_supports_thinking_levels("qwen/qwen3.8-27b")
+    assert effective_reasoning_effort("openai/gpt-oss-120b", .None) == .Some("low")
+    assert effective_reasoning_effort("openai/gpt-oss-120b", .Some("high")) == .Some("high")
+    assert effective_reasoning_effort("qwen/qwen3-32b", .Some("high")).is_none()
+    assert effective_reasoning_effort("qwen/qwen3-32b", .Some("none")) == .Some("none")
+    assert format_thinking_indicator("openai/gpt-oss-120b", .None) == "think low"
+    assert format_thinking_indicator("qwen/qwen3-32b", .Some("high")) == "think high (n/a)"
+}
+
+test "config dual env persistence and project discovery work in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live, std.sys.FsSys } {
+        std.sys.Fs.make_dir_all("/work/proj/src")?
+        std.sys.write_text("/work/proj/package.blood", "package demo\n")?
+        std.sys.write_text("/work/proj/src/main.blood", "namespace demo\npub fn main() {}\n")?
+
+        let ctx = bloodbath.project.ProjectContext.discover("/work/proj/src")
+        assert ctx.root == "/work/proj"
+        assert ctx.resolve_path("proj/src/main.blood") == "/work/proj/src/main.blood"
+
+        let map_opt = bloodbath.project.compact_project_map(ctx)
+        assert map_opt is .Some(m) && m.contains("package.blood") && m.contains("src/main.blood")
+
+        bloodbath.project.add_docs(ctx.root, "Use Blood effects cleanly.")?
+        assert bloodbath.project.read_docs(ctx.root)? == .Some("Use Blood effects cleanly.")
+        bloodbath.project.clear_docs(ctx.root)?
+        assert bloodbath.project.read_docs(ctx.root)?.is_none()
+
+        let cfg = Config.load_in("/home/u/.bloodbath", true)?
+        cfg.set_openrouter_model("openai/gpt-4o-mini")?
+        cfg.set_llm_provider(.OpenRouter)?
+        let env_text = std.sys.Fs.read_text("/home/u/.bloodbath/.env")?
+        assert env_text.contains("OPENROUTER_MODEL=openai/gpt-4o-mini")
+        assert env_text.contains("BLOODBATH_LLM_PROVIDER=openrouter")
+    }
+}
+
+test "skills catalog discovers workspace SKILL.md frontmatter" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/repo/.bloodbath/skills/blood-fix")?
+        std.sys.write_text(
+            "/repo/.bloodbath/skills/blood-fix/SKILL.md",
+            "---\nname: blood-fix\ndescription: Repair Blood compile diagnostics fast\n---\n# Body\n",
+        )?
+        let cat = SkillCatalog.discover("/repo", "/global")
+        assert !cat.is_empty()
+        assert cat.find("blood-fix") is .Some(s) && s.description == "Repair Blood compile diagnostics fast"
+        assert cat.build_index_prompt() is .Some(prompt) && prompt.contains("blood-fix")
+    }
+}
+
+test "memory store remembers facts, searches regex, and runs forced autoDream" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let store = MemoryStore.open("/data", "/repo/blood-app")?
+        store.remember_fact("build", "Always pass BLOOD_JOBS=2 on low-core runners.")?
+        let hits = store.search_entries("BLOOD_JOBS=[0-9]+")?
+        assert !hits.is_empty()
+        store.append_transcript("sess-1", "user", "Fix ownership error in src/main.blood")?
+        let dream = store.maybe_run_dream(true)?
+        assert dream.ran && dream.sessions_consolidated == 1u64
+        let idx = store.read_entry("MEMORY.md")?
+        assert idx.contains("Fix ownership error in src/main.blood")
+    }
+}
+
+test "conversation sticky floor, pinned messages, and compaction preserve invariants" {
+    let conv = Conversation.new("system prompt")
+    conv.push_pinned_message(bloodbath.client.Message { role: "user", content: .Some("Original pinned task") })
+    for i in 0u64..10u64 {
+        conv.push_message(bloodbath.client.Message { role: "user", content: .Some("turn ${i} payload repeated repeated repeated repeated repeated repeated") })
+        conv.push_message(bloodbath.client.Message { role: "assistant", content: .Some("reply ${i} payload repeated repeated repeated repeated repeated repeated") })
+    }
+    let win = conv.build_request_messages(120u32, 2u64)
+    assert win.dropped_count > 0u64
+    assert win.messages[0u64].role == "system"
+    conv.advance_request_floor(win.next_floor)
+    let win2 = conv.build_request_messages(100_000u32, 2u64)
+    // Pinned message stays present even when request_floor advanced past it.
+    assert win2.messages[1u64].content == .Some("Original pinned task")
+
+    let summary = build_local_summary(conv.messages)
+    apply_compaction_summary(mut conv, summary, 2u64)
+    assert conv.messages[0u64].role == "system"
+    assert conv.messages[1u64].content == .Some("Original pinned task")
+    assert conv.messages[2u64].content is .Some(s) && s.contains("[CONVERSATION SUMMARY]")
+}
+
+test "metrics recorder writes JSONL event lines" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live } {
+        let rec = MetricsRecorder.new(.Some("/logs/metrics.jsonl"), "sess-42")
+        rec.record_event("turn", "openai/gpt-oss-120b", 3u32, 500u32, 120u32, 200u32, 850u64, "ok")
+        let content = std.sys.Fs.read_text("/logs/metrics.jsonl")?
+        assert content.contains("\"kind\":\"turn\"")
+        assert content.contains("\"session_id\":\"sess-42\"")
+    }
+}

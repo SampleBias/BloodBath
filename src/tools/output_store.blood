@@ -1,0 +1,60 @@
+/// Persistent tool output store for large command/compiler outputs.
+namespace bloodbath.tools
+
+priv const INLINE_MAX_CHARS: u64 = 10_000u64
+
+@derive(std.Eq)
+pub struct OutputStore {
+    pub evidence_dir: str,
+    pub counter: u64 = 0u64,
+}
+
+pub fn OutputStore.new(evidence_dir: str) -> OutputStore {
+    OutputStore { evidence_dir: evidence_dir.clone(), counter: 0u64 }
+}
+
+/// Persist oversized tool output under `evidence_dir` and return a concise head+tail preview
+/// pointing to the saved file path. Small outputs are returned verbatim.
+pub fn OutputStore.bound_output(
+    mut store: OutputStore,
+    label: str,
+    raw: str,
+    max_chars: u64 = INLINE_MAX_CHARS,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cleaned = bloodbath.ui.strip_ansi(raw)
+    if cleaned.len() <= max_chars {
+        return cleaned
+    }
+    store.counter += 1u64
+    let ts = std.sys.Clock.wall().ns
+    let safe_label = sanitize_label(label)
+    let file_name = "${safe_label}_${ts}_${store.counter}.txt"
+    let full_path = std.path.join_in(std.path.host_flavor(), store.evidence_dir, file_name)
+    let saved_note: str = try {
+        std.sys.Fs.make_dir_all(store.evidence_dir)?
+        std.sys.write_text(full_path, cleaned)?
+        "Full output (${cleaned.len()} bytes) saved to `${full_path}` (inspect with `read_file`)."
+    } catch {
+        std.sys.IoError { .. } => "Output truncated from ${cleaned.len()} bytes."
+    }
+    let head_end = cleaned.floor_char_boundary(max_chars * 3u64 / 5u64)
+    let tail_want = if cleaned.len() > max_chars / 3u64 { cleaned.len() - max_chars / 3u64 } else { head_end }
+    let tail_start = tail_want
+    while tail_start < cleaned.len() && (cleaned.byte(tail_start) & 0xC0u8) == 0x80u8 {
+        tail_start += 1u64
+    }
+    "${cleaned[0u64..head_end]}\n\n... [${saved_note}] ...\n\n${cleaned[tail_start..cleaned.len()]}"
+}
+
+priv fn sanitize_label(label: str) -> str {
+    let out: str = ""
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            out.push(label[i..(i + 1u64)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "tool" } else { out }
+}

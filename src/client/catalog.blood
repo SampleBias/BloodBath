@@ -1,0 +1,177 @@
+/// Groq, OpenRouter, and LM Studio model catalogs with 6-hour disk JSON caching.
+namespace bloodbath.client
+
+priv const CACHE_TTL_SECS: i64 = 21_600i64
+
+@derive(std.Eq)
+pub struct ModelInfo {
+    pub id: str,
+    pub context_window: u32,
+    pub max_completion_tokens: Option<u32> = .None,
+    pub owned_by: str = "",
+    pub prompt_price_per_m: Option<f64> = .None,
+    pub completion_price_per_m: Option<f64> = .None,
+}
+
+pub fn validate_model_id_syntax(model: str) -> Option<str> {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        return .Some("Model ID must not be empty.")
+    }
+    if trimmed.len() > 200u64 {
+        return .Some("Model ID is too long.")
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return .Some("Model ID must not contain whitespace or control characters.")
+        }
+    }
+    .None
+}
+
+pub fn default_groq_catalog() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "openai/gpt-oss-120b", context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
+        ModelInfo { id: "openai/gpt-oss-20b", context_window: 131_072u32, max_completion_tokens: .Some(65_536u32), owned_by: "OpenAI" },
+        ModelInfo { id: "moonshotai/kimi-k2-instruct", context_window: 131_072u32, max_completion_tokens: .Some(16_384u32), owned_by: "Moonshot" },
+        ModelInfo { id: "qwen/qwen3-32b", context_window: 131_072u32, max_completion_tokens: .Some(40_960u32), owned_by: "Alibaba" },
+        ModelInfo { id: "llama-3.3-70b-versatile", context_window: 131_072u32, max_completion_tokens: .Some(32_768u32), owned_by: "Meta" },
+        ModelInfo { id: "groq/compound", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
+        ModelInfo { id: "groq/compound-mini", context_window: 131_072u32, max_completion_tokens: .Some(8_192u32), owned_by: "Groq" },
+    ]
+}
+
+pub fn parse_models_json(raw: str, is_openrouter: bool) -> Vec<ModelInfo> {
+    let models: Vec<ModelInfo> = []
+    let .Some(root) = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None } else {
+        return models
+    }
+    let .Some(dv) = root.get_view("data") else { return models }
+    let arr = dv.to_owned()
+    if !arr.is_array() {
+        return models
+    }
+    for i in 0u64..arr.len() {
+        let .Some(iv) = arr.at_view(i) else { continue }
+        let item = iv.to_owned()
+        let .Some(id) = json_field_str(item, "id") else { continue }
+        if id.trim().is_empty() { continue }
+        let ctx = (json_field_u64(item, "context_length")
+            ?? json_field_u64(item, "context_window")
+            ?? 131_072u64).to_u32()
+        let max_out: Option<u32> = match json_field_u64(item, "max_completion_tokens") {
+            .Some(n) => .Some(n.to_u32()),
+            .None => match item.get_view("top_provider") {
+                .Some(tp) => match json_field_u64(tp.to_owned(), "max_completion_tokens") {
+                    .Some(n) => .Some(n.to_u32()),
+                    .None => .None,
+                }
+                .None => .None,
+            }
+        }
+        let owned_by = json_field_str(item, "owned_by") ?? (if is_openrouter { "OpenRouter" } else { "" })
+        let prompt_m: Option<f64> = .None
+        let comp_m: Option<f64> = .None
+        if is_openrouter {
+            if item.get_view("pricing") is .Some(pv) {
+                let p = pv.to_owned()
+                if json_field_f64(p, "prompt") is .Some(pp) && pp >= 0.0 {
+                    prompt_m = .Some(pp * 1_000_000.0)
+                }
+                if json_field_f64(p, "completion") is .Some(cp) && cp >= 0.0 {
+                    comp_m = .Some(cp * 1_000_000.0)
+                }
+            }
+        }
+        models.push(ModelInfo {
+            id,
+            context_window: ctx,
+            max_completion_tokens: max_out,
+            owned_by,
+            prompt_price_per_m: prompt_m,
+            completion_price_per_m: comp_m,
+        })
+    }
+    models.sort_by { a, b => a.id.cmp(b.id) }
+    models
+}
+
+priv fn read_fresh_cache(cache_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let exists = std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let st = std.sys.Fs.stat(cache_path) catch { std.sys.IoError { .. } => return .None }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let mod_s = st.modified.ns / 1_000_000_000i64
+    if now_s - mod_s > CACHE_TTL_SECS {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(cache_path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+pub fn fetch_provider_catalog(
+    base_url: str,
+    api_key: str,
+    cache_dir: str,
+    cache_name: str,
+    is_openrouter: bool,
+    force_refresh: bool,
+) -> Vec<ModelInfo> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let cache_path = std.path.join_in(std.path.host_flavor(), cache_dir, cache_name)
+    if !force_refresh {
+        if read_fresh_cache(cache_path) is .Some(cached) {
+            let parsed = parse_models_json(cached, is_openrouter)
+            if !parsed.is_empty() {
+                return parsed
+            }
+        }
+    }
+    let url = "${base_url}/models"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout.default())
+    if !api_key.trim().is_empty() {
+        req = try { req.with_bearer(api_key)? } catch {
+            _ => fail LlmError.Transport { msg: "Invalid API key header" }
+        }
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail LlmError.Transport { msg: "Catalog fetch failed: ${e}" }
+    }
+    let tb = std.bytes.Bytes.from_vec(resp.body.clone())
+    let body = tb.to_str() ?? ""
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail classify_http_error(resp.status, body, extract_rate_limits(resp.headers))
+    }
+    let _saved: bool = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_path, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    parse_models_json(body, is_openrouter)
+}
+
+pub fn find_model(catalog: Vec<ModelInfo>, id: str) -> Option<ModelInfo> {
+    let clean = strip_alias_prefix(id.trim())
+    for m in catalog {
+        if m.id == clean {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn strip_alias_prefix(model: str) -> str {
+    if model.starts_with("~") {
+        model[1u64..model.len()].clone()
+    } else {
+        model.clone()
+    }
+}

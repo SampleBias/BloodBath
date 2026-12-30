@@ -1,0 +1,343 @@
+/// Native Blood toolchain tools: run_blood, explain_blood_diagnostic, blood_metadata, blood_project_snapshot.
+namespace bloodbath.tools
+
+priv const DEFAULT_BLOOD_TIMEOUT_SECS: u64 = 180u64
+
+pub fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => -1i32,
+    }
+}
+
+/// Run a Blood CLI command and summarize structured JSON diagnostics when enabled.
+pub fn exec_run_blood(
+    ctx: bloodbath.project.ProjectContext,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(sub_raw) = bloodbath.client.json_field_str(args, "subcommand") else {
+        return "Error: `subcommand` is required."
+    }
+    let sub = sub_raw.trim()
+    let extra: Vec<str> = []
+    if args.get_view("extra_args") is .Some(ev) {
+        let arr = ev.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    if iv.to_owned().as_str() is .Some(s) {
+                        extra.push(move s)
+                    }
+                }
+            }
+        }
+    }
+    let default_json = sub == "check" || sub == "lint"
+    let use_json = bloodbath.client.json_field_bool(args, "use_json") ?? default_json
+    let timeout_s = bloodbath.client.json_field_u64(args, "timeout_secs") ?? DEFAULT_BLOOD_TIMEOUT_SECS
+    let capped_timeout = if timeout_s > 600u64 { 600u64 } else if timeout_s == 0u64 { 60u64 } else { timeout_s }
+
+    let cli_args: Vec<str> = []
+    if use_json && (sub == "check" || sub == "lint" || sub == "map" || sub == "show" || sub == "test") {
+        cli_args.push("--json")
+    }
+    cli_args.push(sub.clone())
+    for a in extra {
+        cli_args.push(a.clone())
+    }
+
+    let cmd = std.sys.command("blood")
+    cmd.args = cli_args
+    cmd.cwd = ctx.root.clone()
+    cmd.timeout_ns = capped_timeout * 1_000_000_000u64
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => return "Error running `blood ${sub}`: ${kind}"
+    }
+    let code = exit_code_of(out.status)
+    let status_label = if out.timed_out {
+        "TIMED OUT after ${capped_timeout}s"
+    } else if code == 0i32 {
+        "OK (exit 0, ${out.elapsed_ms}ms)"
+    } else {
+        "FAILED (exit ${code}, ${out.elapsed_ms}ms)"
+    }
+
+    let body: str = if use_json && (sub == "check" || sub == "lint") {
+        summarize_blood_json(sub, out.stdout, out.stderr)
+    } else {
+        combine_streams(out.stdout, out.stderr)
+    }
+
+    let header = "`blood ${sub} ${std.text.join(extra, " ")}` -> ${status_label}\n"
+    store.bound_output("blood_${sub}", "${header}${body}")
+}
+
+pub fn summarize_blood_json(sub: str, stdout: str, stderr: str) -> str {
+    let raw = if !stdout.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = val_opt else {
+        return combine_streams(stdout, stderr)
+    }
+    if sub == "check" {
+        let lines: Vec<str> = []
+        if root.get_view("diagnostics") is .Some(dv) {
+            let arr = dv.to_owned()
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(iv) {
+                        let item = iv.to_owned()
+                        if item.as_str() is .Some(s) {
+                            lines.push(s)
+                        } else {
+                            let msg = bloodbath.client.json_field_str(item, "message") ?? item.encode()
+                            lines.push(msg)
+                        }
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            if bloodbath.client.json_field_bool(root, "ok") == .Some(true) {
+                return "ok: check (0 diagnostics)"
+            }
+            return combine_streams(stdout, stderr)
+        }
+        return "Diagnostics (${lines.len()}):\n${std.text.join(lines, "\n")}"
+    }
+    if sub == "lint" {
+        let lines: Vec<str> = []
+        if root.get_view("findings") is .Some(fv) {
+            let arr = fv.to_owned()
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(iv) {
+                        let f = iv.to_owned()
+                        let rule = bloodbath.client.json_field_str(f, "rule") ?? "lint"
+                        let sev = bloodbath.client.json_field_str(f, "severity") ?? "warning"
+                        let file = bloodbath.client.json_field_str(f, "file") ?? "?"
+                        let line = bloodbath.client.json_field_u64(f, "line") ?? 0u64
+                        let msg = bloodbath.client.json_field_str(f, "message") ?? ""
+                        let fix = bloodbath.client.json_field_str(f, "fix") ?? ""
+                        let entry = "${file}:${line} [${sev} ${rule}] ${msg}"
+                        if !fix.is_empty() {
+                            entry.push(" | fix: ${fix}")
+                        }
+                        lines.push(move entry)
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            return "ok: lint (0 findings)"
+        }
+        return "Lint findings (${lines.len()}):\n${std.text.join(lines, "\n")}"
+    }
+    combine_streams(stdout, stderr)
+}
+
+pub fn combine_streams(stdout: str, stderr: str) -> str {
+    let out_t = stdout.trim()
+    let err_t = stderr.trim()
+    if out_t.is_empty() && err_t.is_empty() {
+        return "(no output)"
+    }
+    if err_t.is_empty() {
+        return out_t
+    }
+    if out_t.is_empty() {
+        return err_t
+    }
+    "STDOUT:\n${out_t}\n\nSTDERR:\n${err_t}"
+}
+
+/// Explain a Blood compiler diagnostic code or guide topic via `blood guide` and built-in references.
+pub fn exec_explain_blood_diagnostic(
+    ctx: bloodbath.project.ProjectContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(code_raw) = bloodbath.client.json_field_str(args, "code") else {
+        return "Error: `code` is required."
+    }
+    let code = std.text.ascii_lower_str(code_raw.trim())
+    if code.is_empty() {
+        return "Error: `code` must not be empty."
+    }
+
+    // 1. Check built-in quick explanations for frequent Blood compiler rejections.
+    if builtin_blood_diagnostic_help(code) is .Some(help) {
+        return "Blood diagnostic `${code}`:\n${help}"
+    }
+
+    // 2. Try `blood guide <code>` directly (topics: language, ownership, effects, packages, concurrency, testing, traps, ui, style, naming).
+    let cmd = std.sys.command("blood")
+    cmd.args = ["guide", code.clone()]
+    cmd.cwd = ctx.root.clone()
+    cmd.timeout_ns = 20_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    if out_opt is .Some(out) && exit_code_of(out.status) == 0i32 && !out.stdout.trim().is_empty() {
+        let text = out.stdout.trim()
+        if text.len() > 8_000u64 {
+            let cut = text.floor_char_boundary(8_000u64)
+            return "${text[0u64..cut]}\n...[truncated]"
+        }
+        return text
+    }
+
+    // 3. Search installed toolchain's `share/skill/references/errors.md` if present.
+    if std.sys.home_dir() is .Some(home) {
+        let ref_path = std.path.join_in(std.path.host_flavor(), home, ".blood/toolchains/v0.0.28/share/skill/references/errors.md")
+        let ref_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ref_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if ref_opt is .Some(text) {
+            let matches: Vec<str> = []
+            for line in text.lines() {
+                if std.text.ascii_lower_str(line).contains(code) {
+                    matches.push(line.clone())
+                }
+            }
+            if !matches.is_empty() {
+                return "Matches for `${code}` in Blood errors reference:\n${std.text.join(matches, "\n")}"
+            }
+        }
+    }
+
+    "No exact guide found for `${code}`. Run `run_blood` with `subcommand: \"guide\"`, `extra_args: [\"list\"]` to list all Blood compiler guides."
+}
+
+priv fn builtin_blood_diagnostic_help(code: str) -> Option<str> {
+    if code == "moved_read_param" {
+        return .Some("Parameters default to read borrows (`view`). To store or return a parameter in an owned field, either pass `param.clone()` or mark the parameter `move param: T` (and pass `move arg` at call sites).")
+    }
+    if code == "view_escapes" {
+        return .Some("A borrowed view (`view`, string slice `s[a..b]`, or `for x in vec` loop element) cannot outlive its owner. Clone it (`.clone()`, `.to_owned()`, `.to_vec()`) before storing or returning.")
+    }
+    if code == "unhandled_failure" {
+        return .Some("The callee declares `fails { E }`. Propagate with `?` (and add `fails { E }` to your signature), or handle it with `try { expr? } catch { E { .. } => fallback }`.")
+    }
+    if code == "missing_provider" {
+        return .Some("The callee declares `needs { S }`. Add `needs { S }` to your function signature or provide a layer at the root with `provide { Layer } { ... }` (for HTTPS, include `tls.Unaudited` alongside `http.Client.Reactor`).")
+    }
+    if code == "convention_mismatch" {
+        return .Some("Caller passing mode disagrees with parameter mode (`mut` or `move`). Write `mut arg` at the call site for `mut` params, and `move arg` or `arg.clone()` for `move` params.")
+    }
+    if code == "invalid_copy" {
+        return .Some("`@derive(Copy)` requires every field to be Copy (scalars, Copy enums/structs). Remove `Copy` if any field holds `str`, `Vec`, `Map`, or a `linear` handle.")
+    }
+    if code == "unwired_export" {
+        return .Some("A `pub` function is only called from tests and unreachable from the entry point. Wire it into production code, make it `priv`, or remove dead code.")
+    }
+    if code == "empty_catch_swallow" {
+        return .Some("A `catch` arm discards an error by returning `()`. Propagate with `?`, return a meaningful fallback value, or log/handle the failure explicitly.")
+    }
+    .None
+}
+
+/// Inspect Blood manifest (`package.blood`, `workspace.blood`, `package.lock`).
+pub fn exec_blood_metadata(
+    ctx: bloodbath.project.ProjectContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let include_lock = bloodbath.client.json_field_bool(args, "include_lock") ?? false
+    let sections: Vec<str> = []
+
+    let ws_path = std.path.join_in(flavor, ctx.root, "workspace.blood")
+    if std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false } {
+        let ws_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ws_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if ws_opt is .Some(text) {
+            sections.push("## workspace.blood\n```blood\n${text.trim()}\n```")
+        }
+    }
+
+    let pkg_path = std.path.join_in(flavor, ctx.root, "package.blood")
+    if std.sys.Fs.exists(pkg_path) catch { std.sys.IoError { .. } => false } {
+        let pkg_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pkg_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if pkg_opt is .Some(text) {
+            sections.push("## package.blood\n```blood\n${text.trim()}\n```")
+        }
+    }
+
+    if include_lock {
+        let lock_path = std.path.join_in(flavor, ctx.root, "package.lock")
+        if std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false } {
+            let lock_opt: Option<str> = try { .Some(std.sys.Fs.read_text(lock_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+            if lock_opt is .Some(text) {
+                let cut = if text.len() > 4_000u64 { text.floor_char_boundary(4_000u64) } else { text.len() }
+                sections.push("## package.lock\n```\n${text[0u64..cut]}\n```")
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return "No `package.blood` or `workspace.blood` found under `${ctx.root}`."
+    }
+    std.text.join(sections, "\n\n")
+}
+
+/// Produce a compact Blood project snapshot: manifest, `blood --json map --outline`, and git status.
+pub fn exec_blood_project_snapshot(
+    ctx: bloodbath.project.ProjectContext,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let max_symbols = bloodbath.client.json_field_u64(args, "max_symbols") ?? 80u64
+    let parts: Vec<str> = []
+    parts.push("# Blood Project Snapshot (`${ctx.root}`)")
+
+    let meta = exec_blood_metadata(ctx, std.json.object().finish())
+    parts.push(meta)
+
+    // Run `blood --json map --outline` for accurate compiler-parsed symbol graph.
+    let map_cmd = std.sys.command("blood")
+    map_cmd.args = ["--json", "map", "--outline"]
+    map_cmd.cwd = ctx.root.clone()
+    map_cmd.timeout_ns = 45_000_000_000u64
+    let map_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(map_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    if map_opt is .Some(out) && exit_code_of(out.status) == 0i32 && !out.stdout.trim().is_empty() {
+        parts.push(format_blood_outline_json(out.stdout, max_symbols))
+    }
+
+    // Include short git status if inside a git repo.
+    let git_cmd = std.sys.command("git")
+    git_cmd.args = ["status", "--short", "--branch"]
+    git_cmd.cwd = ctx.root.clone()
+    git_cmd.timeout_ns = 10_000_000_000u64
+    let git_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(git_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    if git_opt is .Some(gout) && exit_code_of(gout.status) == 0i32 && !gout.stdout.trim().is_empty() {
+        parts.push("## Git Status\n```\n${gout.stdout.trim()}\n```")
+    }
+
+    store.bound_output("blood_snapshot", std.text.join(parts, "\n\n"))
+}
+
+pub fn format_blood_outline_json(raw: str, max_symbols: u64) -> str {
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw.trim())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = val_opt else { return "## Symbol Outline\n(unparseable map output)" }
+    let .Some(ov) = root.get_view("outline") else { return "## Symbol Outline\n(no outline array)" }
+    let arr = ov.to_owned()
+    if !arr.is_array() {
+        return "## Symbol Outline\n(empty)"
+    }
+    let lines: Vec<str> = []
+    let shown: u64 = 0u64
+    for i in 0u64..arr.len() {
+        if shown >= max_symbols {
+            break
+        }
+        let .Some(iv) = arr.at_view(i) else { continue }
+        let item = iv.to_owned()
+        let name = bloodbath.client.json_field_str(item, "name") ?? continue
+        let file = bloodbath.client.json_field_str(item, "file") ?? "?"
+        let sig = bloodbath.client.json_field_str(item, "sig") ?? ""
+        lines.push("- `${file}`: `${name}` ${sig}")
+        shown += 1u64
+    }
+    let extra_note = if arr.len() > shown {
+        "\n... (${arr.len() - shown} more symbols; use `blood map --sig` or `blood_lsp_query`)"
+    } else {
+        ""
+    }
+    "## Symbol Outline (${arr.len()} symbols)\n${std.text.join(lines, "\n")}${extra_note}"
+}

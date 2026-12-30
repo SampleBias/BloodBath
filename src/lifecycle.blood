@@ -1,0 +1,519 @@
+/// UT lifecycle engine: 4 Blood gates, temporary-index git snapshots/diff, 100-pt independent verifier, and QC scoring.
+namespace bloodbath
+
+pub const GATE_PASSES: u32 = 2u32
+pub const VERIFIER_MAX_ROUNDS: u32 = 16u32
+pub const QC_ACCEPT_SCORE: i32 = 90i32
+pub const DIFF_MAX_CHARS: u64 = 18_000u64
+
+pub const VERIFIER_SYSTEM_PROMPT: str = "You are the independent Blood Bath Verifier (read-only audit role).\nYou did NOT write these changes. Inspect the diff, read modified `.blood` files, and run read-only `blood` commands (`check`, `lint`, `test`, `build`, `map`, `show`) to independently verify the task.\nYou CANNOT edit files or run shell commands.\n\nJudge strictly across 6 categories:\n- correctness (max -25): bugs, logic errors, edge cases, requirement gaps\n- safety (max -25): Blood ownership/effect/error handling, unsafe swallows, security/path bugs\n- maintainability (max -15): dead code, brittle coupling, unwired exports\n- verification (max -15): missing or weak tests, unverified edge cases\n- scope (max -10): unintended edits outside the task\n- style (max -10): idiomatic Blood naming, clarity, minimal purposeful comments\n\nOutput MUST end with structured lines using these exact prefixes:\nVERDICT: ACCEPT | REJECT | BLOCKED\nFINDING: <critical|high|medium|low> | <correctness|safety|maintainability|verification|scope|style> | <file:line or general> | <concrete issue and fix>\nSUMMARY: <concise overall assessment>\n\nIf there are zero findings, omit FINDING lines and write `VERDICT: ACCEPT`."
+
+@derive(std.Eq)
+pub struct GateOutcome {
+    pub name: str,
+    pub command: str,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub summary: str,
+}
+
+@derive(std.Eq)
+pub struct GatesReport {
+    pub outcomes: Vec<GateOutcome> = [],
+    pub all_passed: bool = true,
+}
+
+/// Run all four Blood quality gates (`check`, `lint`, `test`, `build`) in order.
+pub fn run_blood_gates(ctx: bloodbath.project.ProjectContext) -> GatesReport needs { std.sys.Process } {
+    let specs: Vec<(str, Vec<str>, bool)> = [
+        ("check", ["--json", "check"], true),
+        ("lint", ["--json", "lint"], true),
+        ("test", ["test"], false),
+        ("build", ["build"], false),
+    ]
+    let outcomes: Vec<GateOutcome> = []
+    let all_ok: bool = true
+
+    for (name, args, is_json) in specs {
+        let cmd = std.sys.command("blood")
+        cmd.args = args.clone()
+        cmd.cwd = ctx.root.clone()
+        cmd.timeout_ns = 240_000_000_000u64
+        let cmd_str = "blood ${std.text.join(args, " ")}"
+        let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                outcomes.push(GateOutcome {
+                    name: name.clone(),
+                    command: cmd_str.clone(),
+                    passed: false,
+                    exit_code: -1i32,
+                    elapsed_ms: 0u64,
+                    summary: "Failed to invoke blood: ${kind}",
+                })
+                all_ok = false
+                .None
+            }
+        }
+        let .Some(out) = out_opt else { break }
+        let code = bloodbath.tools.exit_code_of(out.status)
+        let passed = !out.timed_out && code == 0i32
+        let summary = if out.timed_out {
+            "Timed out after 240s"
+        } else if is_json {
+            bloodbath.tools.summarize_blood_json(name, out.stdout, out.stderr)
+        } else {
+            bloodbath.tools.combine_streams(out.stdout, out.stderr)
+        }
+        let clipped = if summary.len() > 3_500u64 {
+            let cut = summary.floor_char_boundary(3_500u64)
+            "${summary[0u64..cut]}\n...[truncated]"
+        } else {
+            summary
+        }
+        outcomes.push(GateOutcome {
+            name: name.clone(),
+            command: cmd_str,
+            passed,
+            exit_code: code,
+            elapsed_ms: out.elapsed_ms,
+            summary: clipped,
+        })
+        if !passed {
+            all_ok = false
+            // If `check` fails, downstream gates (`lint`/`test`/`build`) will emit redundant errors.
+            if name == "check" {
+                break
+            }
+        }
+    }
+    GatesReport { outcomes, all_passed: all_ok }
+}
+
+pub fn format_gates_report(rep: GatesReport) -> str {
+    let lines: Vec<str> = []
+    for g in rep.outcomes {
+        let badge = if g.passed { "PASS" } else { "FAIL" }
+        lines.push("- [${badge}] `${g.command}` (exit ${g.exit_code}, ${g.elapsed_ms}ms)")
+        if !g.passed {
+            lines.push("```\n${g.summary}\n```")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Snapshot the working tree (including untracked files) using a temporary git index
+/// so the user's real git staging area is never modified.
+pub fn capture_git_snapshot(ctx: bloodbath.project.ProjectContext) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.wall().ns
+    let idx_path = "/tmp/bloodbath_snap_${ts}.idx"
+    let sh = std.sys.command("/bin/sh")
+    sh.args = [
+        "-c",
+        "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then GIT_INDEX_FILE='${idx_path}' git add -A && GIT_INDEX_FILE='${idx_path}' git write-tree; fi",
+    ]
+    sh.cwd = ctx.root.clone()
+    sh.timeout_ns = 30_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(sh)?) } catch { std.sys.IoError { .. } => .None }
+    let _rm: bool = try { std.sys.Fs.remove_tree(idx_path)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(out) = out_opt else { return .None }
+    let tree = out.stdout.trim()
+    if bloodbath.tools.exit_code_of(out.status) == 0i32 && !tree.is_empty() {
+        .Some(tree)
+    } else {
+        .None
+    }
+}
+
+/// Compute unified diff between a captured snapshot tree (or HEAD) and the current working tree
+/// including new untracked files, via a temporary `GIT_INDEX_FILE`.
+pub fn diff_since_snapshot(
+    ctx: bloodbath.project.ProjectContext,
+    snapshot_tree: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.wall().ns
+    let idx_path = "/tmp/bloodbath_diff_${ts}.idx"
+    let base_ref = snapshot_tree ?? "HEAD"
+    let sh = std.sys.command("/bin/sh")
+    sh.args = [
+        "-c",
+        "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then GIT_INDEX_FILE='${idx_path}' git add -A && GIT_INDEX_FILE='${idx_path}' git diff --cached --stat --patch '${base_ref}'; fi",
+    ]
+    sh.cwd = ctx.root.clone()
+    sh.timeout_ns = 30_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(sh)?) } catch { std.sys.IoError { .. } => .None }
+    let _rm: bool = try { std.sys.Fs.remove_tree(idx_path)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(out) = out_opt else { return "(git diff unavailable)" }
+    let diff = out.stdout.trim()
+    if diff.is_empty() {
+        return "(no working-tree changes detected)"
+    }
+    if diff.len() > DIFF_MAX_CHARS {
+        let cut = diff.floor_char_boundary(DIFF_MAX_CHARS)
+        "${diff[0u64..cut]}\n...[diff truncated at ${DIFF_MAX_CHARS} bytes]"
+    } else {
+        diff
+    }
+}
+
+// --- Review parsing & 100-point QC scoring ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FindingSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+pub fn FindingSeverity.parse(s: str) -> Option<FindingSeverity> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "critical" { .Some(.Critical) }
+    else if low == "high" { .Some(.High) }
+    else if low == "medium" || low == "med" { .Some(.Medium) }
+    else if low == "low" { .Some(.Low) }
+    else { .None }
+}
+
+pub fn FindingSeverity.deduction(sev: FindingSeverity) -> i32 {
+    match sev {
+        .Critical => 25i32,
+        .High => 10i32,
+        .Medium => 4i32,
+        .Low => 1i32,
+    }
+}
+
+pub fn FindingSeverity.as_str(sev: FindingSeverity) -> str {
+    match sev {
+        .Critical => "critical",
+        .High => "high",
+        .Medium => "medium",
+        .Low => "low",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FindingCategory {
+    Correctness,
+    Safety,
+    Maintainability,
+    Verification,
+    Scope,
+    Style,
+}
+
+pub fn FindingCategory.parse(s: str) -> Option<FindingCategory> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "correctness" { .Some(.Correctness) }
+    else if low == "safety" || low == "security" || low == "effects" { .Some(.Safety) }
+    else if low == "maintainability" { .Some(.Maintainability) }
+    else if low == "verification" || low == "tests" || low == "testing" { .Some(.Verification) }
+    else if low == "scope" { .Some(.Scope) }
+    else if low == "style" { .Some(.Style) }
+    else { .None }
+}
+
+pub fn FindingCategory.max_deduction(cat: FindingCategory) -> i32 {
+    match cat {
+        .Correctness => 25i32,
+        .Safety => 25i32,
+        .Maintainability => 15i32,
+        .Verification => 15i32,
+        .Scope => 10i32,
+        .Style => 10i32,
+    }
+}
+
+pub fn FindingCategory.as_str(cat: FindingCategory) -> str {
+    match cat {
+        .Correctness => "correctness",
+        .Safety => "safety",
+        .Maintainability => "maintainability",
+        .Verification => "verification",
+        .Scope => "scope",
+        .Style => "style",
+    }
+}
+
+@derive(std.Eq)
+pub struct ReviewFinding {
+    pub severity: FindingSeverity,
+    pub category: FindingCategory,
+    pub location: str,
+    pub detail: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReviewVerdict {
+    Accept,
+    Reject,
+    Blocked,
+}
+
+pub fn ReviewVerdict.as_str(v: ReviewVerdict) -> str {
+    match v {
+        .Accept => "ACCEPT",
+        .Reject => "REJECT",
+        .Blocked => "BLOCKED",
+    }
+}
+
+@derive(std.Eq)
+pub struct ParsedReview {
+    pub declared_verdict: Option<ReviewVerdict> = .None,
+    pub findings: Vec<ReviewFinding> = [],
+    pub summary: str = "",
+}
+
+@derive(std.Eq)
+pub struct QcAssessment {
+    pub verdict: ReviewVerdict,
+    pub score: i32,
+    pub findings: Vec<ReviewFinding>,
+    pub summary: str,
+    pub reason: str,
+}
+
+pub fn parse_review(raw: str) -> ParsedReview {
+    let declared: Option<ReviewVerdict> = .None
+    let findings: Vec<ReviewFinding> = []
+    let summary_parts: Vec<str> = []
+
+    for line in raw.lines() {
+        let t = line.trim()
+        let up = std.text.ascii_upper_str(t)
+        if up.starts_with("VERDICT:") {
+            let rest = std.text.ascii_upper_str(t[8u64..t.len()].trim())
+            if rest.starts_with("ACCEPT") {
+                declared = .Some(.Accept)
+            } else if rest.starts_with("REJECT") {
+                declared = .Some(.Reject)
+            } else if rest.starts_with("BLOCKED") {
+                declared = .Some(.Blocked)
+            }
+        } else if up.starts_with("FINDING:") {
+            let body = t[8u64..t.len()].trim()
+            let parts: Vec<str> = []
+            for p in body.split("|") {
+                parts.push(p.trim())
+            }
+            if parts.len() >= 4u64 {
+                let sev = FindingSeverity.parse(parts[0u64]) ?? .Medium
+                let cat = FindingCategory.parse(parts[1u64]) ?? .Correctness
+                let loc = parts[2u64].clone()
+                let tail: Vec<str> = []
+                for k in 3u64..parts.len() {
+                    tail.push(parts[k].clone())
+                }
+                findings.push(ReviewFinding {
+                    severity: sev,
+                    category: cat,
+                    location: loc,
+                    detail: std.text.join(tail, " | "),
+                })
+            } else if !body.is_empty() {
+                findings.push(ReviewFinding {
+                    severity: .Medium,
+                    category: .Correctness,
+                    location: "general",
+                    detail: body,
+                })
+            }
+        } else if up.starts_with("SUMMARY:") {
+            let s = t[8u64..t.len()].trim()
+            if !s.is_empty() {
+                summary_parts.push(s)
+            }
+        }
+    }
+
+    ParsedReview {
+        declared_verdict: declared,
+        findings,
+        summary: std.text.join(summary_parts, " "),
+    }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// Apply Vybrid's 100-point rubric: category-capped deductions + zero Critical/High requirement.
+pub fn assess_review(parsed: ParsedReview, gates_passed: bool) -> QcAssessment {
+    if parsed.declared_verdict is .Some(.Blocked) {
+        return QcAssessment {
+            verdict: .Blocked,
+            score: 0i32,
+            findings: parsed.findings.clone(),
+            summary: parsed.summary.clone(),
+            reason: "Independent verifier reported BLOCKED.",
+        }
+    }
+    let d_corr: i32 = 0i32
+    let d_safe: i32 = 0i32
+    let d_maint: i32 = 0i32
+    let d_ver: i32 = 0i32
+    let d_scope: i32 = 0i32
+    let d_style: i32 = 0i32
+    let has_blocker: bool = false
+
+    for f in parsed.findings {
+        let pts = f.severity.deduction()
+        if f.severity is .Critical || f.severity is .High {
+            has_blocker = true
+        }
+        match f.category {
+            .Correctness => d_corr = min_i32(d_corr + pts, FindingCategory.Correctness.max_deduction()),
+            .Safety => d_safe = min_i32(d_safe + pts, FindingCategory.Safety.max_deduction()),
+            .Maintainability => d_maint = min_i32(d_maint + pts, FindingCategory.Maintainability.max_deduction()),
+            .Verification => d_ver = min_i32(d_ver + pts, FindingCategory.Verification.max_deduction()),
+            .Scope => d_scope = min_i32(d_scope + pts, FindingCategory.Scope.max_deduction()),
+            .Style => d_style = min_i32(d_style + pts, FindingCategory.Style.max_deduction()),
+        }
+    }
+
+    let total_ded = d_corr + d_safe + d_maint + d_ver + d_scope + d_style
+    let score = if total_ded >= 100i32 { 0i32 } else { 100i32 - total_ded }
+
+    let verdict: ReviewVerdict = if !gates_passed {
+        .Reject
+    } else if has_blocker || score < QC_ACCEPT_SCORE || parsed.declared_verdict == .Some(.Reject) {
+        .Reject
+    } else if parsed.declared_verdict.is_none() && parsed.findings.is_empty() && parsed.summary.is_empty() {
+        .Blocked
+    } else {
+        .Accept
+    }
+
+    let reason = if !gates_passed {
+        "Blood quality gates did not pass."
+    } else if has_blocker {
+        "Verifier found critical or high severity issue(s)."
+    } else if score < QC_ACCEPT_SCORE {
+        "QC score ${score}/100 is below acceptance threshold (${QC_ACCEPT_SCORE})."
+    } else if verdict is .Blocked {
+        "Verifier returned no structured verdict."
+    } else if verdict is .Reject {
+        "Verifier explicitly rejected the change."
+    } else {
+        "Accepted with QC score ${score}/100 and all Blood gates passing."
+    }
+
+    QcAssessment {
+        verdict,
+        score,
+        findings: parsed.findings.clone(),
+        summary: parsed.summary.clone(),
+        reason,
+    }
+}
+
+pub fn format_assessment(a: QcAssessment) -> str {
+    let lines: Vec<str> = [
+        "QC Decision: ${a.verdict.as_str()} (score ${a.score}/100)",
+        "Reason: ${a.reason}",
+    ]
+    if !a.summary.is_empty() {
+        lines.push("Summary: ${a.summary}")
+    }
+    if !a.findings.is_empty() {
+        lines.push("Findings (${a.findings.len()}):")
+        for f in a.findings {
+            lines.push("- [${f.severity.as_str()} | ${f.category.as_str()}] `${f.location}`: ${f.detail}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Spawn an isolated read-only `bloodbath run --role verifier` subprocess to audit the current diff.
+pub fn run_verifier_subprocess(
+    ctx: bloodbath.project.ProjectContext,
+    model_override: Option<str>,
+    task: str,
+    diff_text: str,
+    gates: GatesReport,
+    focus: str,
+) -> QcAssessment needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => {
+            return QcAssessment {
+                verdict: .Blocked,
+                score: 0i32,
+                findings: [],
+                summary: "",
+                reason: "Could not locate bloodbath executable for verifier subprocess.",
+            }
+        }
+    }
+
+    let packet = "TASK TO VERIFY:\n${task}\n\n"
+    if !focus.trim().is_empty() {
+        packet.push("FOCUS AREAS:\n${focus.trim()}\n\n")
+    }
+    packet.push("BLOOD QUALITY GATES:\n${format_gates_report(gates)}\n\n")
+    packet.push("WORKING TREE DIFF:\n```diff\n${diff_text}\n```\n")
+
+    let ts = std.sys.Clock.wall().ns
+    let report_path = "/tmp/bloodbath_verifier_${ts}.json"
+    let args: Vec<str> = [
+        "run", "--role", "verifier", "--max-rounds", "${VERIFIER_MAX_ROUNDS}", "--report", report_path.clone(),
+    ]
+    if model_override is .Some(m) && !m.trim().is_empty() {
+        args.push("--model")
+        args.push(m.trim())
+    }
+
+    let cmd = std.sys.command(exe)
+    cmd.args = args
+    cmd.cwd = ctx.root.clone()
+
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(child) = child_opt else {
+        return QcAssessment {
+            verdict: .Blocked,
+            score: 0i32,
+            findings: [],
+            summary: "",
+            reason: "Failed to spawn independent verifier subprocess.",
+        }
+    }
+
+    let _wrote: bool = try { child.write_all(packet)?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+
+    let out_opt: Option<std.sys.Output> = try { .Some(child.close()?) } catch { std.sys.IoError { .. } => .None }
+    let report_text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(report_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let _rm_rep: bool = try { std.sys.Fs.remove_tree(report_path)?; true } catch { std.sys.IoError { .. } => false }
+
+    // Prefer the structured JSON report's `response` field if present; fall back to stdout.
+    let raw_review: str = ""
+    if report_text_opt is .Some(rtxt) {
+        let jopt: Option<std.json.Value> = try { .Some(std.json.Value.parse(rtxt)?) } catch { std.json.Bad { .. } => .None }
+        if jopt is .Some(jv) {
+            if bloodbath.client.json_field_str(jv, "response") is .Some(resp) && !resp.trim().is_empty() {
+                raw_review = resp
+            }
+        }
+    }
+    if raw_review.is_empty() {
+        if out_opt is .Some(out) {
+            raw_review = out.stdout
+        }
+    }
+
+    if raw_review.trim().is_empty() {
+        return QcAssessment {
+            verdict: .Blocked,
+            score: 0i32,
+            findings: [],
+            summary: "",
+            reason: "Verifier subprocess exited without producing a review.",
+        }
+    }
+
+    let parsed = parse_review(raw_review)
+    assess_review(parsed, gates.all_passed)
+}

@@ -1,0 +1,464 @@
+/// Blood-aware file tools: read (with outline, symbol lookup, mtime cache), create, edit, scaffold.
+namespace bloodbath.tools
+
+priv const MAX_READ_FILE_BYTES: u64 = 512_000u64
+
+@derive(Copy, std.Eq)
+pub struct FileFingerprint {
+    pub modified_ns: i64,
+    pub len: u64,
+}
+
+pub struct ReadFileCache {
+    pub entries: Map<str, FileFingerprint> = Map.new(),
+}
+
+pub fn ReadFileCache.new() -> ReadFileCache {
+    ReadFileCache { entries: Map.new() }
+}
+
+pub fn ReadFileCache.invalidate(mut cache: ReadFileCache, path: str) {
+    let _ = cache.entries.remove(path)
+}
+
+pub fn ReadFileCache.clear(mut cache: ReadFileCache) {
+    cache.entries = Map.new()
+}
+
+pub fn ReadFileCache.is_unchanged(cache: ReadFileCache, path: str, fp: FileFingerprint) -> bool {
+    match cache.entries.get_view(path) {
+        .Some(prev) => prev.modified_ns == fp.modified_ns && prev.len == fp.len,
+        .None => false,
+    }
+}
+
+pub fn ReadFileCache.record(mut cache: ReadFileCache, path: str, fp: FileFingerprint) {
+    cache.entries.insert(path.clone(), fp)
+}
+
+/// Extract Blood (and general code) top-level symbol headers with 1-based line numbers.
+pub fn extract_blood_outline(content: str) -> str {
+    let out: Vec<str> = []
+    let line_no: u64 = 0u64
+    for raw in content.lines() {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if is_outline_header(trimmed) {
+            let clean = if trimmed.len() > 140u64 {
+                let cut = trimmed.floor_char_boundary(140u64)
+                "${trimmed[0u64..cut]}..."
+            } else {
+                trimmed
+            }
+            out.push("${line_no}: ${clean}")
+        }
+    }
+    if out.is_empty() {
+        "(no top-level symbols detected)"
+    } else {
+        std.text.join(out, "\n")
+    }
+}
+
+priv fn is_outline_header(trimmed: str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*") {
+        return false
+    }
+    let prefixes: [str; 30] = [
+        "namespace ", "package ", "pub fn ", "priv fn ", "fn ",
+        "pub struct ", "priv struct ", "pub linear struct ", "priv linear struct ", "struct ",
+        "pub enum ", "priv enum ", "enum ",
+        "pub trait ", "priv trait ", "trait ",
+        "impl ",
+        "pub service ", "pub shareable service ", "priv service ", "service ",
+        "pub layer ", "priv layer ", "layer ",
+        "pub const ", "priv const ", "const ",
+        "pub type ", "priv type ", "test \"",
+    ]
+    for p in prefixes {
+        if trimmed.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Find a named Blood symbol definition (`fn`, `struct`, `enum`, `trait`, `service`, `layer`, `const`, `type`)
+/// and return its numbered lines through the matching closing brace.
+pub fn extract_blood_symbol(content: str, symbol: str) -> Option<str> {
+    let needle = symbol.trim()
+    if needle.is_empty() {
+        return .None
+    }
+    let lines: Vec<str> = []
+    for l in content.lines() {
+        lines.push(l.clone())
+    }
+    let start_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !is_outline_header(t) {
+            continue
+        }
+        if contains_ident_token(t, needle) {
+            start_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(s) = start_idx else { return .None }
+
+    // Walk forward matching braces; single-line declarations (const/type) finish on the same line.
+    let depth: i64 = 0i64
+    let seen_brace: bool = false
+    let end_idx: u64 = s
+    let i: u64 = s
+    while i < lines.len() {
+        let line = lines[i]
+        for j in 0u64..line.len() {
+            let b = line.byte(j)
+            if b == '{' {
+                depth += 1i64
+                seen_brace = true
+            } else if b == '}' {
+                depth -= 1i64
+            }
+        }
+        end_idx = i
+        if seen_brace && depth <= 0i64 {
+            break
+        }
+        if !seen_brace && i > s + 3u64 {
+            break
+        }
+        i += 1u64
+    }
+
+    let rendered: Vec<str> = []
+    for k in s..(end_idx + 1u64) {
+        rendered.push("${k + 1u64}: ${lines[k]}")
+    }
+    .Some(std.text.join(rendered, "\n"))
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn contains_ident_token(line: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > line.len() {
+        return false
+    }
+    let limit = line.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if line[i..(i + needle.len())] == needle {
+            let left_ok = i == 0u64 || !is_ident_byte(line.byte(i - 1u64))
+            let right_pos = i + needle.len()
+            let right_ok = right_pos >= line.len() || !is_ident_byte(line.byte(right_pos))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn format_numbered_lines(content: str, start_line: Option<u64>, end_line: Option<u64>) -> str {
+    let lines: Vec<str> = []
+    for l in content.lines() {
+        lines.push(l.clone())
+    }
+    let total = lines.len()
+    if total == 0u64 {
+        return "(empty file)"
+    }
+    let s1 = start_line ?? 1u64
+    let start_idx: u64 = if s1 <= 1u64 { 0u64 } else if s1 - 1u64 >= total { total } else { s1 - 1u64 }
+    let e1 = end_line ?? total
+    let end_idx: u64 = if e1 >= total { total } else { e1 }
+    if start_idx >= end_idx {
+        return "(line range ${s1}..${e1} outside file with ${total} lines)"
+    }
+    let out: Vec<str> = []
+    for i in start_idx..end_idx {
+        out.push("${i + 1u64}: ${lines[i]}")
+    }
+    let header = "[lines ${start_idx + 1u64}-${end_idx} of ${total}]\n"
+    "${header}${std.text.join(out, "\n")}"
+}
+
+pub fn exec_read_file(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(req_path) = bloodbath.client.json_field_str(args, "file_path") else {
+        return "Error: `file_path` is required."
+    }
+    let resolved = ctx.resolve_path(req_path)
+    let st = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => return ctx.not_found_message(req_path, resolved)
+    }
+    if !(st.kind is .File) {
+        return "Error: `${ctx.root_relative(resolved)}` is not a regular file."
+    }
+    if st.len > MAX_READ_FILE_BYTES {
+        return "Error: `${ctx.root_relative(resolved)}` is ${st.len} bytes (exceeds ${MAX_READ_FILE_BYTES}-byte limit). Use `enhanced_grep` or read a specific line range."
+    }
+
+    let start_line = bloodbath.client.json_field_u64(args, "start_line")
+    let end_line = bloodbath.client.json_field_u64(args, "end_line")
+    let outline = bloodbath.client.json_field_bool(args, "outline") ?? false
+    let symbol = bloodbath.client.json_field_str(args, "symbol")
+    let force_reread = bloodbath.client.json_field_bool(args, "force_reread") ?? false
+
+    let is_full_read = start_line.is_none() && end_line.is_none() && !outline && symbol.is_none()
+    let fp = FileFingerprint { modified_ns: st.modified.ns, len: st.len }
+    if is_full_read && !force_reread && cache.is_unchanged(resolved, fp) {
+        return "File `${ctx.root_relative(resolved)}` is unchanged since it was read earlier in this session (${st.len} bytes). Pass `force_reread: true` or a line range if you need it reprinted."
+    }
+
+    let content = try { std.sys.Fs.read_text(resolved)? } catch {
+        std.sys.IoError { .. } => return "Error reading `${resolved}`",
+        std.Malformed { .. } => return "Error: `${ctx.root_relative(resolved)}` is not valid UTF-8 text.",
+    }
+
+    if outline {
+        let out = extract_blood_outline(content)
+        return "Outline of `${ctx.root_relative(resolved)}`:\n${out}"
+    }
+    if symbol is .Some(sym) && !sym.trim().is_empty() {
+        return match extract_blood_symbol(content, sym) {
+            .Some(block) => "Symbol `${sym}` in `${ctx.root_relative(resolved)}`:\n${block}",
+            .None => "Symbol `${sym}` not found in `${ctx.root_relative(resolved)}`. Try `outline: true` to list symbols.",
+        }
+    }
+
+    if is_full_read {
+        cache.record(resolved, fp)
+    }
+    let body = format_numbered_lines(content, start_line, end_line)
+    store.bound_output("read_${ctx.root_relative(resolved)}", "File `${ctx.root_relative(resolved)}`:\n${body}")
+}
+
+pub fn exec_read_multiple_files(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(fv) = args.get_view("file_paths") else {
+        return "Error: `file_paths` array is required."
+    }
+    let arr = fv.to_owned()
+    if !arr.is_array() || arr.len() == 0u64 {
+        return "Error: `file_paths` must be a non-empty array of strings."
+    }
+    let outline = bloodbath.client.json_field_bool(args, "outline") ?? false
+    let sections: Vec<str> = []
+    for i in 0u64..arr.len() {
+        let .Some(iv) = arr.at_view(i) else { continue }
+        let .Some(fp) = iv.to_owned().as_str() else { continue }
+        let sub = std.json.object()
+        sub.push("file_path", bloodbath.client.json_str_val(fp))
+        sub.push("outline", bloodbath.client.json_bool_val(outline))
+        sections.push(exec_read_file(ctx, mut cache, mut store, sub.finish()))
+    }
+    store.bound_output("read_multiple", std.text.join(sections, "\n\n---\n\n"))
+}
+
+pub fn exec_create_file(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(req_path) = bloodbath.client.json_field_str(args, "file_path") else {
+        return "Error: `file_path` is required."
+    }
+    let .Some(content) = bloodbath.client.json_field_str(args, "content") else {
+        return "Error: `content` is required."
+    }
+    let resolved = ctx.resolve_path(req_path)
+    let ok: str = try {
+        if std.path.parent_view_in(std.path.host_flavor(), resolved) is .Some(parent) {
+            let ps = parent.to_owned()
+            if !ps.is_empty() {
+                std.sys.Fs.make_dir_all(ps)?
+            }
+        }
+        std.sys.Fs.write_atomic(resolved, content)?
+        cache.invalidate(resolved)
+        "Wrote `${ctx.root_relative(resolved)}` (${content.len()} bytes)."
+    } catch {
+        std.sys.IoError { .. } => "Error: failed to write `${resolved}`."
+    }
+    ok
+}
+
+pub fn exec_create_multiple_files(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(fv) = args.get_view("files") else {
+        return "Error: `files` array is required."
+    }
+    let arr = fv.to_owned()
+    if !arr.is_array() {
+        return "Error: `files` must be an array of {file_path, content} objects."
+    }
+    let results: Vec<str> = []
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(iv) {
+            results.push(exec_create_file(ctx, mut cache, iv.to_owned()))
+        }
+    }
+    std.text.join(results, "\n")
+}
+
+pub fn exec_edit_file(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(req_path) = bloodbath.client.json_field_str(args, "file_path") else {
+        return "Error: `file_path` is required."
+    }
+    let .Some(new_text) = bloodbath.client.json_field_str(args, "new_text") else {
+        return "Error: `new_text` is required."
+    }
+    let resolved = ctx.resolve_path(req_path)
+    let content = try { std.sys.Fs.read_text(resolved)? } catch {
+        std.sys.IoError { .. } => return ctx.not_found_message(req_path, resolved),
+        std.Malformed { .. } => return "Error: `${ctx.root_relative(resolved)}` is not valid UTF-8.",
+    }
+
+    let old_text_opt = bloodbath.client.json_field_str(args, "old_text")
+    let replace_all = bloodbath.client.json_field_bool(args, "replace_all") ?? false
+    let start_line = bloodbath.client.json_field_u64(args, "start_line")
+    let end_line = bloodbath.client.json_field_u64(args, "end_line")
+
+    let updated: str = ""
+    let summary: str = ""
+
+    if old_text_opt is .Some(old_text) && !old_text.is_empty() {
+        let count = count_occurrences(content, old_text)
+        if count == 0u64 {
+            return "Error: `old_text` not found in `${ctx.root_relative(resolved)}`. Re-read the target section first."
+        }
+        if count > 1u64 && !replace_all {
+            return "Error: `old_text` matched ${count} times in `${ctx.root_relative(resolved)}`. Provide more surrounding context or set `replace_all: true`."
+        }
+        updated = content.replace(old_text, new_text)
+        summary = "Replaced ${count} occurrence(s) in `${ctx.root_relative(resolved)}`."
+    } else if start_line is .Some(sl) {
+        let lines: Vec<str> = []
+        for l in content.lines() {
+            lines.push(l.clone())
+        }
+        let el = end_line ?? sl
+        if sl == 0u64 || sl > lines.len() || el < sl || el > lines.len() {
+            return "Error: invalid line range ${sl}..${el} for `${ctx.root_relative(resolved)}` (${lines.len()} lines)."
+        }
+        let rebuilt: Vec<str> = []
+        for i in 0u64..(sl - 1u64) {
+            rebuilt.push(lines[i].clone())
+        }
+        rebuilt.push(new_text.clone())
+        for i in el..lines.len() {
+            rebuilt.push(lines[i].clone())
+        }
+        updated = std.text.join(rebuilt, "\n")
+        if content.ends_with("\n") && !updated.ends_with("\n") {
+            updated.push("\n")
+        }
+        summary = "Replaced lines ${sl}-${el} in `${ctx.root_relative(resolved)}`."
+    } else {
+        return "Error: provide either `old_text` or `start_line` for `edit_file`."
+    }
+
+    let ok: str = try {
+        std.sys.Fs.write_atomic(resolved, updated)?
+        cache.invalidate(resolved)
+        "${summary} (${updated.len()} bytes)"
+    } catch {
+        std.sys.IoError { .. } => "Error: failed to write updated `${resolved}`."
+    }
+    ok
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit = haystack.len() - needle.len()
+    while i <= limit {
+        if haystack[i..(i + needle.len())] == needle {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+pub fn exec_create_project_structure(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base_raw = bloodbath.client.json_field_str(args, "base_dir") ?? "."
+    let base = ctx.resolve_path(base_raw)
+    let flavor = std.path.host_flavor()
+    let created_dirs: u64 = 0u64
+    let created_files: u64 = 0u64
+
+    if args.get_view("directories") is .Some(dv) {
+        let arr = dv.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    if iv.to_owned().as_str() is .Some(rel) && !rel.trim().is_empty() {
+                        let target = std.path.join_in(flavor, base, rel.trim())
+                        let ok: bool = try { std.sys.Fs.make_dir_all(target)?; true } catch { std.sys.IoError { .. } => false }
+                        if ok { created_dirs += 1u64 }
+                    }
+                }
+            }
+        }
+    }
+    if args.get_view("files") is .Some(fv) {
+        let arr = fv.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    let obj = iv.to_owned()
+                    let p_opt: Option<str> = match bloodbath.client.json_field_str(obj, "path") {
+                        .Some(p) => .Some(p),
+                        .None => bloodbath.client.json_field_str(obj, "file_path"),
+                    }
+                    let c_opt = bloodbath.client.json_field_str(obj, "content")
+                    if p_opt is .Some(rel) && c_opt is .Some(content) {
+                        let target = std.path.join_in(flavor, base, rel.trim())
+                        let ok: bool = try {
+                            if std.path.parent_view_in(flavor, target) is .Some(par) {
+                                let ps = par.to_owned()
+                                if !ps.is_empty() { std.sys.Fs.make_dir_all(ps)? }
+                            }
+                            std.sys.Fs.write_atomic(target, content)?
+                            cache.invalidate(target)
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        if ok { created_files += 1u64 }
+                    }
+                }
+            }
+        }
+    }
+    "Scaffolded ${created_dirs} directory(ies) and ${created_files} file(s) under `${ctx.root_relative(base)}`."
+}

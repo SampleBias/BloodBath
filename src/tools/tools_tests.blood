@@ -1,0 +1,91 @@
+namespace bloodbath.tools
+
+test "tool definitions expose all 22 non-Mesh tools and restrict Verifier to 7 read-only tools" {
+    let all = get_all_tools()
+    assert all.len() == 22u64
+    let ver = get_tools_for_role(.Verifier)
+    assert ver.len() == 7u64
+    for t in all {
+        assert !std.text.ascii_lower_str(t.function.name).contains("mesh")
+    }
+}
+
+test "read_file extracts Blood outline, symbol block, and caches unchanged reads" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/package.blood", "package demo\n")?
+        std.sys.write_text(
+            "/repo/src/lib.blood",
+            "namespace demo\n\npub struct Item {\n    pub count: u32,\n}\n\npub fn compute(x: u32) -> u32 {\n    x + 1u32\n}\n",
+        )?
+        let ctx = bloodbath.project.ProjectContext.from_root("/repo")
+        let cache = ReadFileCache.new()
+        let store = OutputStore.new("/repo/.ev")
+
+        let a_out = std.json.Value.parse(r#"{"file_path":"src/lib.blood","outline":true}"#)?
+        let outline = exec_read_file(ctx, mut cache, mut store, a_out)
+        assert outline.contains("pub struct Item") && outline.contains("pub fn compute")
+
+        let a_sym = std.json.Value.parse(r#"{"file_path":"src/lib.blood","symbol":"compute"}"#)?
+        let sym = exec_read_file(ctx, mut cache, mut store, a_sym)
+        assert sym.contains("x + 1u32")
+
+        let a_full = std.json.Value.parse(r#"{"file_path":"src/lib.blood"}"#)?
+        let first = exec_read_file(ctx, mut cache, mut store, a_full)
+        assert first.contains("namespace demo")
+        let second = exec_read_file(ctx, mut cache, mut store, a_full)
+        assert second.contains("unchanged since it was read earlier")
+
+        // Edit invalidates cache.
+        let edit_args = std.json.Value.parse(r#"{"file_path":"src/lib.blood","old_text":"x + 1u32","new_text":"x + 2u32"}"#)?
+        let er = exec_edit_file(ctx, mut cache, edit_args)
+        assert er.contains("Replaced 1 occurrence")
+        let third = exec_read_file(ctx, mut cache, mut store, a_full)
+        assert third.contains("x + 2u32")
+    }
+}
+
+test "enhanced_grep, scaffold, TODO locking, and requested_files preloader work end to end" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "package demo\n")?
+        let ctx = bloodbath.project.ProjectContext.from_root("/p")
+        let cache = ReadFileCache.new()
+        let store = OutputStore.new("/p/.ev")
+
+        let sc = std.json.Value.parse(r#"{"directories":["src"],"files":[{"path":"src/a.blood","content":"pub fn crimson_wave() -> u32 { 7u32 }\n"},{"path":"TODO.md","content":"- [ ] Wire Blood LSP\n- [ ] Ship release\n"}]}"#)?
+        let sc_res = exec_create_project_structure(ctx, mut cache, sc)
+        assert sc_res.contains("1 directory(ies) and 2 file(s)")
+
+        let grep_args = std.json.Value.parse(r#"{"pattern":"crimson_[a-z]+","include_ext":"blood"}"#)?
+        let gr = exec_enhanced_grep(ctx, mut store, grep_args)
+        assert gr.contains("src/a.blood:1:")
+
+        let todo_open = exec_get_todo_items(ctx, std.json.object().finish())
+        assert todo_open.contains("2 open, 0 completed")
+        let mark = exec_mark_todo_complete(ctx, mut cache, std.json.Value.parse(r#"{"item_text":"Blood LSP"}"#)?)
+        assert mark.contains("[x] Wire Blood LSP")
+        let todo_after = exec_get_todo_items(ctx, std.json.object().finish())
+        assert todo_after.contains("1 open, 1 completed")
+
+        let preload = bloodbath.build_preloaded_files_block(ctx, "Please check `src/a.blood` for bugs.")
+        assert preload is .Some(block) && block.contains("crimson_wave")
+    }
+}
+
+test "LSP Content-Length framer round-trips JSON-RPC frames" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+    let framed = lsp_frame(body)
+    let popped = pop_lsp_message(framed)
+    assert popped is .Some((got, rest)) && got == body && rest.is_empty()
+}
+
+test "blood_tools diagnostic JSON summarizer handles check and lint output" {
+    let check_json = "{\"ok\":false,\"diagnostics\":[\"src/main.blood:4:5: moved_read_param\"]}"
+    let cs = summarize_blood_json("check", check_json, "")
+    assert cs.contains("Diagnostics (1)") && cs.contains("moved_read_param")
+
+    let lint_json = "{\"schema_version\":1,\"findings\":[{\"rule\":\"unwired_export\",\"severity\":\"warning\",\"file\":\"src/a.blood\",\"line\":10,\"message\":\"unused\",\"fix\":\"wire it\"}]}"
+    let ls = summarize_blood_json("lint", lint_json, "")
+    assert ls.contains("Lint findings (1)") && ls.contains("unwired_export")
+}

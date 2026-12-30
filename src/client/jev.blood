@@ -1,0 +1,192 @@
+/// Jev 4-tier automatic model routing (OpenRouter Decisions API + deterministic fallback).
+namespace bloodbath.client
+
+pub const JEV_CONFIDENCE_FLOOR: f64 = 0.45
+pub const JEV_DECISIONS_MODEL: str = "openai/gpt-4o-mini"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JevTier {
+    Prep,
+    Code,
+    CodeHard,
+    Quick,
+}
+
+pub fn JevTier.label(t: JevTier) -> str {
+    match t {
+        .Prep => "prep",
+        .Code => "code",
+        .CodeHard => "code-hard",
+        .Quick => "quick",
+    }
+}
+
+pub fn JevTier.model_for(t: JevTier, tiers: TierModels) -> str {
+    match t {
+        .Prep => tiers.prep.clone(),
+        .Code => tiers.code.clone(),
+        .CodeHard => tiers.code_hard.clone(),
+        .Quick => tiers.quick.clone(),
+    }
+}
+
+/// Deterministic local rubric classifying a user prompt when remote routing is disabled,
+/// unavailable, or below `JEV_CONFIDENCE_FLOOR`.
+pub fn classify_tier_local(prompt: str) -> (JevTier, f64) {
+    let low = std.text.ascii_lower_str(prompt.trim())
+    if low.len() < 48u64 && !low.contains("refactor") && !low.contains("architect") && !low.contains("implement") && !low.contains("fix") && !low.contains("debug") {
+        return (.Quick, 0.72)
+    }
+    let hard_signals: [str; 12] = [
+        "architect", "concurrency", "deadlock", "race condition", "unsafe", "memory leak",
+        "ownership", "effect system", "compiler", "refactor across", "migration", "security audit",
+    ]
+    for sig in hard_signals {
+        if low.contains(sig) {
+            return (.CodeHard, 0.80)
+        }
+    }
+    let prep_signals: [str; 9] = [
+        "plan ", "design ", "compare ", "review ", "analyze ", "explain the architecture",
+        "research ", "tradeoff", "specification",
+    ]
+    for sig in prep_signals {
+        if low.contains(sig) {
+            return (.Prep, 0.76)
+        }
+    }
+    let code_signals: [str; 12] = [
+        "implement", "fix", "add ", "edit", "write ", "test", "bug", "error", "compile",
+        "function", "struct", "blood",
+    ]
+    for sig in code_signals {
+        if low.contains(sig) {
+            return (.Code, 0.78)
+        }
+    }
+    (.Quick, 0.55)
+}
+
+/// Parse a JSON decision `{ "tier": "prep|code|code-hard|quick", "confidence": 0.0..1.0 }`.
+pub fn parse_jev_decision(raw: str) -> Option<(JevTier, f64)> {
+    let trimmed = raw.trim()
+    let json_slice = extract_json_object(trimmed) ?? trimmed
+    let val = try { std.json.Value.parse(json_slice)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(tier_str) = json_field_str(val, "tier") else { return .None }
+    let low = std.text.ascii_lower_str(tier_str.trim())
+    let tier: JevTier = if low == "prep" || low == "plan" || low == "research" {
+        .Prep
+    } else if low == "code-hard" || low == "code_hard" || low == "hard" {
+        .CodeHard
+    } else if low == "code" {
+        .Code
+    } else if low == "quick" || low == "fast" {
+        .Quick
+    } else {
+        return .None
+    }
+    let conf = json_field_f64(val, "confidence") ?? 0.75
+    .Some((tier, conf))
+}
+
+priv fn extract_json_object(text: str) -> Option<str> {
+    let start = text.find("{") catch { std.NotFound { .. } => return .None }
+    let end: u64 = text.len()
+    while end > start {
+        end -= 1u64
+        if text.byte(end) == '}' {
+            return .Some(text[start..(end + 1u64)].clone())
+        }
+    }
+    .None
+}
+
+/// Select the route for a turn. Uses the direct fast-path when all four tiers share one model;
+/// otherwise queries the OpenRouter Decisions endpoint (when `openrouter_api_key` is present)
+/// with the 4-question rubric, falling back to the local rubric + pinned model safely.
+pub fn select_route(
+    user_message: str,
+    tiers: TierModels,
+    pinned_model: str,
+    openrouter_api_key: Option<str>,
+) -> RouteChoice needs { http.Client } {
+    if tiers.shared_model() is .Some(shared) {
+        return RouteChoice { label: "direct", model: shared, note: .None }
+    }
+    if openrouter_api_key is .Some(key) && !key.trim().is_empty() {
+        let remote = query_remote_decision(key.trim(), user_message)
+        if remote is .Some((tier, conf)) && conf >= JEV_CONFIDENCE_FLOOR {
+            let model = tier.model_for(tiers)
+            if !model.trim().is_empty() {
+                return RouteChoice { label: tier.label(), model, note: .None }
+            }
+        }
+    }
+    let (local_tier, local_conf) = classify_tier_local(user_message)
+    if local_conf < JEV_CONFIDENCE_FLOOR && !pinned_model.trim().is_empty() {
+        return RouteChoice {
+            label: "pinned",
+            model: pinned_model.clone(),
+            note: .Some("low confidence fallback"),
+        }
+    }
+    let chosen = local_tier.model_for(tiers)
+    if chosen.trim().is_empty() {
+        RouteChoice { label: "pinned", model: pinned_model.clone(), note: .Some("empty tier") }
+    } else {
+        RouteChoice { label: local_tier.label(), model: chosen, note: .Some("local rubric") }
+    }
+}
+
+priv fn query_remote_decision(api_key: str, user_message: str) -> Option<(JevTier, f64)> needs { http.Client } {
+    let snippet = if user_message.len() > 1_200u64 {
+        let cut = user_message.floor_char_boundary(1_200u64)
+        user_message[0u64..cut].clone()
+    } else {
+        user_message.clone()
+    }
+    let rubric = "Classify the coding prompt into one of 4 tiers by answering:\n1. Is it planning, design, comparison, or architectural review? -> \"prep\"\n2. Does it require deep systems reasoning (ownership/effects/concurrency/compiler/multi-file refactor)? -> \"code-hard\"\n3. Is it standard feature implementation, bug fix, or test writing? -> \"code\"\n4. Is it a short question, command lookup, or tiny edit? -> \"quick\"\nRespond ONLY with compact JSON: {\"tier\":\"prep|code|code-hard|quick\",\"confidence\":0.0}"
+    let client = LlmClient.new(
+        api_key,
+        bloodbath.OPENROUTER_BASE_URL,
+        JEV_DECISIONS_MODEL,
+        RequestTuning { max_completion_tokens: 96u32, temperature: 0.0 },
+    )
+    let msgs: Vec<Message> = [
+        Message { role: "system", content: .Some(rubric) },
+        Message { role: "user", content: .Some(snippet) },
+    ]
+    let reply_opt: Option<str> = try {
+        let (text, _) = client.send_chat_completion(msgs)?
+        .Some(text)
+    } catch {
+        LlmError.RateLimited { .. }
+        | LlmError.ContextLengthExceeded { .. }
+        | LlmError.InvalidRequest { .. }
+        | LlmError.AuthFailed { .. }
+        | LlmError.ServerError { .. }
+        | LlmError.Transport { .. }
+        | LlmError.MalformedStream { .. } => .None
+    }
+    let .Some(reply) = reply_opt else { return .None }
+    parse_jev_decision(reply)
+}
+
+/// Choose a replacement model when a routed model hits an output-length or rate limit.
+pub fn replacement_for_failure(tiers: TierModels, pinned_model: str, failed_model: str, reason: str) -> Option<RouteChoice> {
+    if tiers.direct_replacement(pinned_model, failed_model) is .Some(direct) {
+        return .Some(direct)
+    }
+    let candidates: Vec<(str, str)> = [
+        ("code-hard", tiers.code_hard.clone()),
+        ("prep", tiers.prep.clone()),
+        ("code", tiers.code.clone()),
+        ("pinned", pinned_model.clone()),
+    ]
+    for (label, model) in candidates {
+        if !model.trim().is_empty() && model != failed_model {
+            return .Some(RouteChoice { label: label.clone(), model: model.clone(), note: .Some(reason.clone()) })
+        }
+    }
+    .None
+}

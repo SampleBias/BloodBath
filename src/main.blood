@@ -1,0 +1,375 @@
+/// Blood Bath entry point: CLI dispatch and full interactive all-red Blood coding harness REPL.
+namespace bloodbath
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(i) else { break }
+        args.push(move a)
+        i += 1u64
+    }
+    args
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args = collect_cli_args()
+        let cmd_opt: Option<CliCommand> = try { .Some(parse_cli(args)?) } catch {
+            CliError { msg } => {
+                std.sys.Stdio.eprintln("error: ${msg}\n\n${CLI_USAGE}")
+                .None
+            }
+        }
+        let .Some(cmd) = cmd_opt else { return EXIT_USAGE_OR_CONFIG }
+        match cmd {
+            .Version => {
+                bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson_bold("bloodbath ${bloodbath.ui.VERSION}")}\n")
+                EXIT_OK
+            }
+            .Help => {
+                bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson(CLI_USAGE)}\n")
+                EXIT_OK
+            }
+            .Run { args: run_args } => execute_headless_run(run_args),
+            .Interactive => run_interactive_repl(),
+        }
+    }
+}
+
+priv fn print_repl_help() needs { std.sys.Env, std.sys.Stdio } {
+    let help = "\nBlood Bath Commands:\n  /menu                     Open interactive settings menu (providers, Jev, LSP, keys, memory)\n  /model <id>               Switch active model for the current provider\n  /provider <name>          Switch provider (groq | openrouter | lmstudio)\n  /think <level>            Set thinking effort (default | low | medium | high)\n  /jev <on|off>             Toggle Jev 4-tier automatic routing\n  /ut <task>                Run task through Blood UT lifecycle (4 gates + independent Verifier)\n  /review [focus]           Run independent read-only Verifier on current working tree diff\n  /reasoning                Show full reasoning trace from the previous turn\n  /compact                  Compact conversation history and archive to JSONL\n  /clear                    Clear conversation history (keeps system prompt)\n  /status                   Show provider, model, token usage, context ring, and Blood LSP status\n  /index [refresh]          View or regenerate root `index.md`\n  /docs [add <t>|clear]     View, append to, or clear `.bloodbath/docs.md`\n  /memory [search|remember] List, search, or save facts to persistent project memory\n  /dream                    Run autoDream consolidation on recent transcripts now\n  /skills [name]            List discovered `SKILL.md` skills or inspect one by name\n  /lsp <on|off>             Toggle `blood lsp --stdio` integration\n  /version                  Print Blood Bath version\n  !                         Toggle persistent shell mode\n  !<command>                Run one shell command (supports `!cd <dir>`)\n  exit | quit               Exit Blood Bath\n"
+    bloodbath.ui.write_out_quiet(bloodbath.ui.red_crimson(help))
+}
+
+priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, http.Client } {
+    let cfg = try { Config.load()? } catch {
+        std.sys.IoError { .. } => {
+            bloodbath.ui.print_error("Failed to initialize ~/.bloodbath configuration directory.")
+            return EXIT_USAGE_OR_CONFIG
+        }
+    }
+    let cwd = std.sys.cwd() catch { std.sys.IoError { .. } => "." }
+    let ctx = bloodbath.project.ProjectContext.discover(cwd)
+    let session_id = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => "session" }
+    let mem_opt: Option<MemoryStore> = try { .Some(MemoryStore.open(cfg.data_dir, ctx.root)?) } catch { std.sys.IoError { .. } => .None }
+
+    if mem_opt is .Some(m) {
+        let _dream_ok: bool = try { m.maybe_run_dream(false)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let skills = SkillCatalog.discover(ctx.root, cfg.data_dir)
+    let sys_prompt = build_system_prompt(ctx, .Implementer, mem_opt, skills, true)
+    let conv = Conversation.new(sys_prompt)
+    let executor = bloodbath.tools.ToolExecutor.new(ctx, cfg, .Implementer, mem_opt)
+    let archive = bloodbath.ui.ReasoningArchive.new()
+    let metrics = MetricsRecorder.new(cfg.metrics_file, session_id)
+    let reader = bloodbath.ui.StdinReader.new()
+    let shell_mode: bool = false
+
+    bloodbath.ui.display_banner()
+    bloodbath.ui.display_mode_header()
+    bloodbath.ui.display_cwd(ctx.cwd)
+    if cfg.effective_chat_params().is_none() {
+        bloodbath.ui.print_warning("No API key configured for ${cfg.llm_provider.as_env_value()}. Type `/menu` to configure Groq, OpenRouter, or LM Studio.")
+    }
+
+    loop {
+        let model_id = cfg.active_model_id()
+        let think_label = format_thinking_indicator(model_id, cfg.reasoning_effort)
+        let ctx_used = conv.last_prompt_tokens ?? estimate_messages_tokens(conv.messages)
+        let cwd_disp = bloodbath.project.format_path_for_display(ctx.cwd)
+
+        let .Some(raw_input) = bloodbath.ui.read_chat_prompt(
+            mut reader,
+            cfg.llm_provider.as_env_value(),
+            model_id,
+            think_label,
+            ctx_used,
+            cfg.context_token_budget,
+            cwd_disp,
+            shell_mode,
+        ) else {
+            break
+        }
+
+        let trimmed = raw_input.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "exit" || trimmed == "quit" || trimmed == "/exit" || trimmed == "/quit" {
+            bloodbath.ui.println_red("Exiting Blood Bath.")
+            break
+        }
+        if trimmed == "!" {
+            shell_mode = !shell_mode
+            bloodbath.ui.print_info(if shell_mode { "Entered shell mode (type `!` to return to agent mode)." } else { "Returned to Blood Bath agent mode." })
+            continue
+        }
+        if shell_mode {
+            let _ = run_shell_line(mut ctx, trimmed)
+            executor.ctx = ctx.clone()
+            conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
+            continue
+        }
+        if trimmed.starts_with("!") {
+            let sh_cmd = trimmed[1u64..trimmed.len()].trim()
+            let _ = run_shell_line(mut ctx, sh_cmd)
+            executor.ctx = ctx.clone()
+            conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
+            continue
+        }
+
+        if trimmed == "/help" || trimmed == "/?" {
+            print_repl_help()
+            continue
+        }
+        if trimmed == "/version" {
+            bloodbath.ui.print_info("Blood Bath v${bloodbath.ui.VERSION} — ${bloodbath.ui.TAGLINE}")
+            continue
+        }
+        if trimmed == "/menu" || trimmed == "/settings" {
+            run_settings_menu(mut cfg, mut ctx, mut mem_opt, mut reader)
+            executor.cfg = cfg.clone()
+            executor.ctx = ctx.clone()
+            executor.memory = mem_opt.clone()
+            conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
+            continue
+        }
+        if trimmed == "/clear" {
+            conv.clear_keeping_system()
+            executor.cache.clear()
+            bloodbath.ui.clear_screen()
+            bloodbath.ui.display_banner()
+            bloodbath.ui.print_success("Conversation cleared.")
+            continue
+        }
+        if trimmed == "/reasoning" || trimmed == "/o" {
+            archive.display_panel()
+            continue
+        }
+        if trimmed == "/status" {
+            let ring = bloodbath.ui.red_dim(bloodbath.ui.format_context_ring(ctx_used.to_u64(), cfg.context_token_budget.to_u64()))
+            let bill = bloodbath.ui.format_tokens_short(conv.total_billable_tokens)
+            let cached = bloodbath.ui.format_tokens_short(conv.total_cached_tokens)
+            let catalog_note: str = match bloodbath.client.find_model(bloodbath.client.default_groq_catalog(), model_id) {
+                .Some(info) => " (window ${bloodbath.ui.format_tokens_short(info.context_window.to_u64())})",
+                .None => "",
+            }
+            bloodbath.ui.print_info("Provider: ${cfg.llm_provider.as_env_value()} | Model: ${model_id}${catalog_note} | ${think_label} | Jev: ${if cfg.jev_enabled() { "on" } else { "off" }} | LSP: ${if cfg.blood_lsp_enabled { "on" } else { "off" }}")
+            bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("Context: ")}${ring} ${bloodbath.ui.red_dim("| Session tokens: ${bill} billable, ${cached} cached | Root: ${ctx.root}")}\n")
+            continue
+        }
+        if trimmed == "/compact" {
+            let _arch: bool = try { archive_messages_jsonl(cfg.messages_dir, session_id, conv.messages)?; true } catch { std.sys.IoError { .. } => false }
+            let summary: str = match cfg.effective_chat_params() {
+                .Some((key, base, m)) => {
+                    let c = bloodbath.client.LlmClient.new(key, base, m, cfg.request_tuning())
+                    try {
+                        let (s, _) = c.send_chat_completion(build_compaction_summary_messages(conv.messages))?
+                        if s.trim().is_empty() { build_local_summary(conv.messages) } else { s }
+                    } catch {
+                        bloodbath.client.LlmError.RateLimited { .. }
+                        | bloodbath.client.LlmError.ContextLengthExceeded { .. }
+                        | bloodbath.client.LlmError.InvalidRequest { .. }
+                        | bloodbath.client.LlmError.AuthFailed { .. }
+                        | bloodbath.client.LlmError.ServerError { .. }
+                        | bloodbath.client.LlmError.Transport { .. }
+                        | bloodbath.client.LlmError.MalformedStream { .. } => build_local_summary(conv.messages)
+                    }
+                }
+                .None => build_local_summary(conv.messages),
+            }
+            apply_compaction_summary(mut conv, summary, 4u64)
+            bloodbath.ui.print_success("Compacted conversation history.")
+            continue
+        }
+        if trimmed.starts_with("/model ") {
+            let m = trimmed[7u64..trimmed.len()].trim()
+            if bloodbath.client.validate_model_id_syntax(m) is .Some(err) {
+                bloodbath.ui.print_error(err)
+            } else {
+                let ok: bool = match cfg.llm_provider {
+                    .Groq => try { cfg.set_groq_model(m)?; true } catch {
+                        std.sys.IoError { .. } => false,
+                        bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+                    },
+                    .OpenRouter => try { cfg.set_openrouter_model(m)?; true } catch {
+                        std.sys.IoError { .. } => false,
+                        bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+                    },
+                    .LmStudio => { cfg.override_active_model(m); true },
+                }
+                executor.cfg = cfg.clone()
+                if ok { bloodbath.ui.print_success("Active model set to `${cfg.active_model_id()}`.") }
+            }
+            continue
+        }
+        if trimmed.starts_with("/provider ") {
+            let p_str = trimmed[10u64..trimmed.len()].trim()
+            match LlmProvider.parse(p_str) {
+                .Some(p) => {
+                    let ok: bool = try { cfg.set_llm_provider(p)?; true } catch { std.sys.IoError { .. } => false }
+                    executor.cfg = cfg.clone()
+                    if ok { bloodbath.ui.print_success("Switched provider to `${p.as_env_value()}`.") }
+                }
+                .None => bloodbath.ui.print_error("Unknown provider `${p_str}`. Use groq, openrouter, or lmstudio."),
+            }
+            continue
+        }
+        if trimmed.starts_with("/think ") {
+            let lvl = trimmed[7u64..trimmed.len()].trim()
+            let eff: Option<str> = if lvl == "default" { .None } else { .Some(lvl) }
+            let ok: bool = try { cfg.set_reasoning_effort(eff)?; true } catch {
+                bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+                std.sys.IoError { .. } => false,
+            }
+            executor.cfg = cfg.clone()
+            if ok { bloodbath.ui.print_success("Thinking effort: ${format_thinking_indicator(cfg.active_model_id(), cfg.reasoning_effort)}.") }
+            continue
+        }
+        if trimmed.starts_with("/jev ") {
+            let flag = parse_bool_env(trimmed[5u64..trimmed.len()].trim())
+            let ok: bool = match cfg.llm_provider {
+                .Groq => try { cfg.set_groq_jev_routing(flag)?; true } catch { std.sys.IoError { .. } => false },
+                .OpenRouter => try { cfg.set_jev_routing(flag)?; true } catch { std.sys.IoError { .. } => false },
+                .LmStudio => { bloodbath.ui.print_warning("Jev routing is only for Groq and OpenRouter."); false },
+            }
+            executor.cfg = cfg.clone()
+            if ok { bloodbath.ui.print_success("Jev routing set to ${if flag { "on" } else { "off" }}.") }
+            continue
+        }
+        if trimmed.starts_with("/lsp ") {
+            let flag = parse_bool_env(trimmed[5u64..trimmed.len()].trim())
+            let ok: bool = try { cfg.set_blood_lsp_enabled(flag)?; true } catch { std.sys.IoError { .. } => false }
+            executor.cfg = cfg.clone()
+            if ok { bloodbath.ui.print_success("Blood LSP ${if flag { "enabled" } else { "disabled" }}.") }
+            continue
+        }
+        if trimmed == "/index" || trimmed == "/index refresh" {
+            let res = if trimmed == "/index refresh" {
+                try { bloodbath.project.generate_index(ctx, false, false)? } catch {
+                    bloodbath.client.AppError { msg } => msg,
+                    std.sys.IoError { .. } | std.Malformed { .. } => "Failed to refresh index.md.",
+                }
+            } else {
+                try { bloodbath.project.read_index(ctx, true)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "Failed to read index.md." }
+            }
+            bloodbath.ui.println_red(res)
+            continue
+        }
+        if trimmed == "/docs" || trimmed.starts_with("/docs ") {
+            let rest = if trimmed.len() > 5u64 { trimmed[5u64..trimmed.len()].trim() } else { "" }
+            if rest == "clear" {
+                let _c: bool = try { bloodbath.project.clear_docs(ctx.root)?; true } catch { std.sys.IoError { .. } => false }
+                bloodbath.ui.print_success("Cleared `.bloodbath/docs.md`.")
+            } else if rest.starts_with("add ") {
+                let body = rest[4u64..rest.len()].trim()
+                let _a: bool = try { bloodbath.project.add_docs(ctx.root, body)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+                bloodbath.ui.print_success("Appended note to `.bloodbath/docs.md`.")
+            } else {
+                let docs = try { bloodbath.project.read_docs(ctx.root)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+                match docs {
+                    .Some(d) => bloodbath.ui.println_red(d),
+                    .None => bloodbath.ui.print_info("No `.bloodbath/docs.md` found. Use `/docs add <text>`."),
+                }
+            }
+            conv.sync_system_prompt(build_system_prompt(ctx, .Implementer, mem_opt, skills, true))
+            continue
+        }
+        if trimmed == "/memory" || trimmed.starts_with("/memory ") {
+            let rest = if trimmed.len() > 7u64 { trimmed[7u64..trimmed.len()].trim() } else { "" }
+            match mem_opt {
+                .Some(m) => {
+                    if rest.starts_with("search ") {
+                        let q = rest[7u64..rest.len()].trim()
+                        let o = std.json.object()
+                        o.push("pattern", bloodbath.client.json_str_val(q))
+                        bloodbath.ui.println_red(bloodbath.tools.exec_search_memory(m, o.finish()))
+                    } else if rest.starts_with("remember ") {
+                        let fact = rest[9u64..rest.len()].trim()
+                        let ok: bool = try { m.remember_fact("notes", fact)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+                        if ok { bloodbath.ui.print_success("Saved fact to project memory.") }
+                        else { bloodbath.ui.print_error("Failed to save memory fact.") }
+                    } else {
+                        bloodbath.ui.println_red(bloodbath.tools.exec_list_memory(m))
+                    }
+                }
+                .None => bloodbath.ui.print_warning("Project memory is unavailable."),
+            }
+            continue
+        }
+        if trimmed == "/dream" {
+            match mem_opt {
+                .Some(m) => {
+                    let res_opt: Option<DreamOutcome> = try { .Some(m.maybe_run_dream(true)?) } catch { std.sys.IoError { .. } => .None }
+                    match res_opt {
+                        .Some(o) => bloodbath.ui.print_success("autoDream: ${o.reason} (${o.sessions_consolidated} session(s))."),
+                        .None => bloodbath.ui.print_error("autoDream failed."),
+                    }
+                }
+                .None => bloodbath.ui.print_warning("Project memory is unavailable."),
+            }
+            continue
+        }
+        if trimmed == "/skills" || trimmed.starts_with("/skills ") {
+            let arg = if trimmed.len() > 7u64 { trimmed[7u64..trimmed.len()].trim() } else { "" }
+            if !arg.is_empty() {
+                match skills.find(arg) {
+                    .Some(s) => bloodbath.ui.print_info("${s.name} (${s.source}): ${s.description}\nPath: ${s.path}"),
+                    .None => bloodbath.ui.print_warning("Skill `${arg}` not found."),
+                }
+            } else if skills.is_empty() {
+                bloodbath.ui.print_info("No skills found in `.bloodbath/skills`, `skills/`, or `~/.bloodbath/skills`.")
+            } else if skills.build_index_prompt() is .Some(s) {
+                bloodbath.ui.println_red(s)
+            }
+            continue
+        }
+        if trimmed == "/review" || trimmed.starts_with("/review ") {
+            let focus = if trimmed.len() > 7u64 { trimmed[7u64..trimmed.len()].trim() } else { "" }
+            bloodbath.ui.print_info("Running Blood quality gates and independent Verifier...")
+            let gates = run_blood_gates(ctx)
+            let diff = diff_since_snapshot(ctx, .None)
+            let qc = run_verifier_subprocess(ctx, .Some(cfg.active_model_id()), "Review working tree changes", diff, gates, focus)
+            bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_bright(format_assessment(qc))}\n\n")
+            continue
+        }
+        if trimmed.starts_with("/ut ") {
+            let task_text = trimmed[4u64..trimmed.len()].trim()
+            if task_text.is_empty() {
+                bloodbath.ui.print_warning("Usage: /ut <task description>")
+                continue
+            }
+            if mem_opt is .Some(m) {
+                let _t: bool = try { m.append_transcript(session_id, "user", task_text)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let (out, _, _) = run_ut_lifecycle(mut cfg, mut conv, mut executor, mut archive, metrics, task_text, false)
+            if out.error is .Some(e) {
+                bloodbath.ui.print_error(e)
+            }
+            continue
+        }
+
+        // Standard interactive agent turn
+        if mem_opt is .Some(m) {
+            let _tu: bool = try { m.append_transcript(session_id, "user", trimmed)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let outcome = run_turn(mut cfg, mut conv, mut executor, mut archive, metrics, trimmed, false, false)
+        if outcome.error is .Some(e) {
+            bloodbath.ui.print_error(e)
+        } else if mem_opt is .Some(m) && !outcome.response.is_empty() {
+            let _ta: bool = try { m.append_transcript(session_id, "assistant", outcome.response)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    EXIT_OK
+}

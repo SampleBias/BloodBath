@@ -1,0 +1,323 @@
+/// Blood LSP client (`blood lsp --stdio` over JSON-RPC Content-Length framing) with `blood map/show` fallback.
+namespace bloodbath.tools
+
+priv const LSP_READ_TIMEOUT_NS: u64 = 6_000_000_000u64
+
+pub fn lsp_frame(payload: str) -> str {
+    "Content-Length: ${payload.len()}\r\n\r\n${payload}"
+}
+
+priv fn file_uri(path: str) -> str {
+    "file://${path}"
+}
+
+priv fn split_command_words(cmd_line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for part in cmd_line.trim().split(" ") {
+        if !part.is_empty() {
+            words.push(part.clone())
+        }
+    }
+    words
+}
+
+/// Parse one JSON-RPC message framed by `Content-Length: N\r\n\r\n<body>` from `buf`.
+/// Returns `(parsed_json, remaining_bytes)` when a full message is available.
+pub fn pop_lsp_message(buf: str) -> Option<(str, str)> {
+    let sep = buf.find("\r\n\r\n") catch { std.NotFound { .. } => return .None }
+    let header_block = buf[0u64..sep]
+    let content_len: Option<u64> = .None
+    for line in header_block.lines() {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("content-length:") {
+            let num_str = low[15u64..low.len()].trim()
+            content_len = try { .Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        }
+    }
+    let .Some(need) = content_len else { return .None }
+    let body_start = sep + 4u64
+    if buf.len() < body_start + need {
+        return .None
+    }
+    let body = buf[body_start..(body_start + need)].clone()
+    let rest = buf[(body_start + need)..buf.len()].clone()
+    .Some((body, rest))
+}
+
+priv fn send_lsp_request(
+    mut child: std.sys.IoChild,
+    id: i64,
+    method: str,
+    params: std.json.Value,
+) fails { std.sys.IoError } {
+    let req = std.json.object()
+    req.push("jsonrpc", bloodbath.client.json_str_val("2.0"))
+    req.push("id", std.json.Value.from_i64(id))
+    req.push("method", bloodbath.client.json_str_val(method))
+    req.push("params", params)
+    child.write_all(lsp_frame(req.finish().encode()))?
+}
+
+priv fn send_lsp_notification(
+    mut child: std.sys.IoChild,
+    method: str,
+    params: std.json.Value,
+) fails { std.sys.IoError } {
+    let req = std.json.object()
+    req.push("jsonrpc", bloodbath.client.json_str_val("2.0"))
+    req.push("method", bloodbath.client.json_str_val(method))
+    req.push("params", params)
+    child.write_all(lsp_frame(req.finish().encode()))?
+}
+
+priv fn read_lsp_response_for_id(
+    mut child: std.sys.IoChild,
+    mut pending: str,
+    target_id: i64,
+) -> Option<std.json.Value> {
+    let attempts: u64 = 0u64
+    while attempts < 16u64 {
+        loop {
+            let pop_opt = pop_lsp_message(pending)
+            let .Some((body, rest)) = pop_opt else { break }
+            pending = rest
+            let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(val) = parsed_opt else { continue }
+            if val.get_view("id") is .Some(idv) {
+                if idv.to_owned().as_i64() == .Some(target_id) {
+                    return .Some(val)
+                }
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got = try { child.read_stdout_within(mut chunk, LSP_READ_TIMEOUT_NS)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 {
+            break
+        }
+        let s_opt: Option<str> = try { .Some(chunk.to_str()?) } catch { std.Malformed { .. } => .None }
+        if s_opt is .Some(s) {
+            pending.push(s)
+        }
+        attempts += 1u64
+    }
+    .None
+}
+
+/// Query `blood lsp --stdio` when LSP is enabled and responsive; automatically fall back
+/// to `blood --json map/show` so Blood symbol queries work reliably even without a live LSP server.
+pub fn exec_blood_lsp_query(
+    ctx: bloodbath.project.ProjectContext,
+    cfg: bloodbath.Config,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(op_raw) = bloodbath.client.json_field_str(args, "operation") else {
+        return "Error: `operation` is required (hover, definition, references, document_symbols, workspace_symbols, diagnostics)."
+    }
+    let op = std.text.ascii_lower_str(op_raw.trim())
+    let file_path_opt = bloodbath.client.json_field_str(args, "file_path")
+    let line = bloodbath.client.json_field_u64(args, "line") ?? 1u64
+    let col = bloodbath.client.json_field_u64(args, "column") ?? 1u64
+    let query = bloodbath.client.json_field_str(args, "query") ?? ""
+
+    if cfg.blood_lsp_enabled {
+        let lsp_root = cfg.blood_lsp_root ?? ctx.root.clone()
+        if try_live_blood_lsp(cfg.blood_lsp_command, lsp_root, ctx, op, file_path_opt.clone(), line, col, query) is .Some(ans) {
+            return store.bound_output("blood_lsp_${op}", ans)
+        }
+    }
+
+    // Reliable Blood toolchain fallback via `blood --json map / show / check`.
+    let fallback = run_blood_lsp_fallback(ctx, op, file_path_opt, query)
+    store.bound_output("blood_lsp_${op}", fallback)
+}
+
+priv fn try_live_blood_lsp(
+    command_str: str,
+    lsp_root: str,
+    ctx: bloodbath.project.ProjectContext,
+    op: str,
+    file_path_opt: Option<str>,
+    line: u64,
+    col: u64,
+    query: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let words = split_command_words(command_str)
+    if words.is_empty() {
+        return .None
+    }
+    let cmd = std.sys.command(words[0u64].clone())
+    let rest: Vec<str> = []
+    for i in 1u64..words.len() {
+        rest.push(words[i].clone())
+    }
+    cmd.args = rest
+    cmd.cwd = lsp_root.clone()
+
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(child) = child_opt else { return .None }
+    let pending: str = ""
+
+    let init_params = std.json.object()
+    init_params.push("processId", std.json.Value.Null)
+    init_params.push("rootUri", bloodbath.client.json_str_val(file_uri(lsp_root)))
+    init_params.push("capabilities", std.json.object().finish())
+
+    let init_sent: bool = try {
+        send_lsp_request(mut child, 1i64, "initialize", init_params.finish())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !init_sent {
+        child.abort()
+        return .None
+    }
+    if read_lsp_response_for_id(mut child, mut pending, 1i64).is_none() {
+        child.abort()
+        return .None
+    }
+    let _init_note: bool = try { send_lsp_notification(mut child, "initialized", std.json.object().finish())?; true } catch { std.sys.IoError { .. } => false }
+
+    // Open target file if supplied.
+    let target_uri: Option<str> = .None
+    if file_path_opt is .Some(fp) && !fp.trim().is_empty() {
+        let resolved = ctx.resolve_path(fp)
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(resolved)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if text_opt is .Some(text) {
+            let uri = file_uri(resolved)
+            target_uri = .Some(uri.clone())
+            let td = std.json.object()
+            td.push("uri", bloodbath.client.json_str_val(uri))
+            td.push("languageId", bloodbath.client.json_str_val("blood"))
+            td.push("version", std.json.Value.from_u64(1u64))
+            td.push("text", bloodbath.client.json_str_val(text))
+            let open_p = std.json.object()
+            open_p.push("textDocument", td.finish())
+            let _opened: bool = try { send_lsp_notification(mut child, "textDocument/didOpen", open_p.finish())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let method: str = ""
+    let params = std.json.object()
+    let line0 = if line > 0u64 { line - 1u64 } else { 0u64 }
+    let col0 = if col > 0u64 { col - 1u64 } else { 0u64 }
+
+    if op == "workspace_symbols" {
+        method = "workspace/symbol"
+        params.push("query", bloodbath.client.json_str_val(query))
+    } else {
+        let .Some(uri) = target_uri else {
+            child.abort()
+            return .None
+        }
+        let td = std.json.object()
+        td.push("uri", bloodbath.client.json_str_val(uri))
+        params.push("textDocument", td.finish())
+        if op == "document_symbols" {
+            method = "textDocument/documentSymbol"
+        } else if op == "diagnostics" {
+            method = "textDocument/diagnostic"
+        } else {
+            let pos = std.json.object()
+            pos.push("line", std.json.Value.from_u64(line0))
+            pos.push("character", std.json.Value.from_u64(col0))
+            params.push("position", pos.finish())
+            if op == "hover" {
+                method = "textDocument/hover"
+            } else if op == "definition" {
+                method = "textDocument/definition"
+            } else if op == "references" {
+                method = "textDocument/references"
+                let rctx = std.json.object()
+                rctx.push("includeDeclaration", bloodbath.client.json_bool_val(true))
+                params.push("context", rctx.finish())
+            } else {
+                child.abort()
+                return .None
+            }
+        }
+    }
+
+    let req_ok: bool = try {
+        send_lsp_request(mut child, 2i64, method, params.finish())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let answer: Option<str> = if req_ok {
+        match read_lsp_response_for_id(mut child, mut pending, 2i64) {
+            .Some(resp) => .Some("Blood LSP (`${method}`):\n${resp.encode()}"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let _shut: bool = try { send_lsp_request(mut child, 3i64, "shutdown", std.json.Value.Null)?; true } catch { std.sys.IoError { .. } => false }
+    child.abort()
+    answer
+}
+
+priv fn run_blood_lsp_fallback(
+    ctx: bloodbath.project.ProjectContext,
+    op: str,
+    file_path_opt: Option<str>,
+    query: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if op == "diagnostics" {
+        let cmd = std.sys.command("blood")
+        cmd.args = ["--json", "check"]
+        cmd.cwd = ctx.root.clone()
+        cmd.timeout_ns = 60_000_000_000u64
+        let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+        return match out_opt {
+            .Some(out) => "Blood diagnostics (via `blood --json check`):\n${summarize_blood_json("check", out.stdout, out.stderr)}",
+            .None => "Error: could not invoke `blood check`.",
+        }
+    }
+    if op == "document_symbols" {
+        if file_path_opt is .Some(fp) {
+            let resolved = ctx.resolve_path(fp)
+            let rel = ctx.root_relative(resolved)
+            let cmd = std.sys.command("blood")
+            cmd.args = ["map", "--file", rel.clone(), "--sig"]
+            cmd.cwd = ctx.root.clone()
+            cmd.timeout_ns = 30_000_000_000u64
+            let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+            if out_opt is .Some(out) && exit_code_of(out.status) == 0i32 && !out.stdout.trim().is_empty() {
+                return "Document symbols for `${rel}` (via `blood map`):\n${out.stdout.trim()}"
+            }
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(resolved)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+            if text_opt is .Some(text) {
+                return "Document symbols for `${rel}`:\n${extract_blood_outline(text)}"
+            }
+        }
+        return "Error: `file_path` is required for `document_symbols`."
+    }
+    if !query.trim().is_empty() {
+        let cmd = std.sys.command("blood")
+        if op == "references" {
+            cmd.args = ["show", "--callers", query.trim()]
+        } else if op == "hover" || op == "definition" {
+            cmd.args = ["show", "--sig", "--docs", query.trim()]
+        } else {
+            cmd.args = ["map", "--sig", "*${query.trim()}*"]
+        }
+        cmd.cwd = ctx.root.clone()
+        cmd.timeout_ns = 30_000_000_000u64
+        let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+        if out_opt is .Some(out) && !out.stdout.trim().is_empty() {
+            return "Blood symbol query (`${op}` via `blood ${cmd.args[0u64]}`):\n${out.stdout.trim()}"
+        }
+    }
+    let cmd = std.sys.command("blood")
+    cmd.args = ["--json", "map", "--outline"]
+    cmd.cwd = ctx.root.clone()
+    cmd.timeout_ns = 30_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    match out_opt {
+        .Some(out) if exit_code_of(out.status) == 0i32 => format_blood_outline_json(out.stdout, 60u64),
+        _ => "Blood LSP is disabled or unavailable; pass `query` with a symbol name or enable LSP via `/menu`.",
+    }
+}

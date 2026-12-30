@@ -1,0 +1,326 @@
+/// Full all-red interactive `/menu` configuration interface (Groq, OpenRouter, LM Studio, Jev, Blood LSP, SerpAPI, Docs, Memory).
+namespace bloodbath
+
+pub fn run_settings_menu(
+    mut cfg: Config,
+    mut ctx: bloodbath.project.ProjectContext,
+    mut mem: Option<MemoryStore>,
+    mut reader: bloodbath.ui.StdinReader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    loop {
+        let prov = cfg.llm_provider.as_env_value()
+        let model = cfg.active_model_id()
+        let jev_str = if cfg.jev_enabled() { "on" } else { "off" }
+        let lsp_str = if cfg.blood_lsp_enabled { "on (${cfg.blood_lsp_command})" } else { "off" }
+        let think_str = format_thinking_indicator(model, cfg.reasoning_effort)
+        let serp_str = if cfg.serpapi_key.is_some() { "configured" } else { "not set" }
+
+        bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_bright("═══ Blood Bath Settings Menu ═══")}\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("Active: ${prov} | ${model} | ${think_str} | Jev: ${jev_str}")}\n\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1.")} Switch LLM provider (groq / openrouter / lmstudio)\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  2.")} Configure Groq (API key, model, Jev tiers, Compound)\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  3.")} Configure OpenRouter (API key, model, Jev tiers)\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  4.")} Configure LM Studio (base URL, API key, model)\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  5.")} Thinking / reasoning effort (${think_str})\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  6.")} Blood LSP settings (${lsp_str})\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  7.")} SerpAPI web search key (${serp_str})\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  8.")} Project docs, memory & index (.bloodbath/docs.md, MEMORY.md, index.md)\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  9.")} Test active provider connection\n")
+        bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("  0.")} Back to chat\n\n")
+
+        let .Some(choice_raw) = bloodbath.ui.prompt_line(mut reader, "Menu [0-9]>") else { break }
+        let choice = choice_raw.trim()
+        if choice == "0" || choice.is_empty() || choice == "q" || choice == "exit" {
+            break
+        } else if choice == "1" {
+            menu_switch_provider(mut cfg, mut reader)
+        } else if choice == "2" {
+            menu_configure_groq(mut cfg, mut reader)
+        } else if choice == "3" {
+            menu_configure_openrouter(mut cfg, mut reader)
+        } else if choice == "4" {
+            menu_configure_lm_studio(mut cfg, mut reader)
+        } else if choice == "5" {
+            menu_configure_thinking(mut cfg, mut reader)
+        } else if choice == "6" {
+            menu_configure_lsp(mut cfg, mut reader)
+        } else if choice == "7" {
+            menu_configure_serpapi(mut cfg, mut reader)
+        } else if choice == "8" {
+            menu_project_knowledge(ctx, mut mem, mut reader)
+        } else if choice == "9" {
+            menu_test_connection(cfg)
+        } else {
+            bloodbath.ui.print_warning("Unknown menu option `${choice}`.")
+        }
+    }
+}
+
+priv fn menu_switch_provider(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Groq\n  2. OpenRouter\n  3. LM Studio\n")}")
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Provider [1-3]>") else { return }
+    let t = raw.trim()
+    let prov_opt: Option<LlmProvider> = if t == "1" || t == "groq" {
+        .Some(.Groq)
+    } else if t == "2" || t == "openrouter" {
+        .Some(.OpenRouter)
+    } else if t == "3" || t == "lmstudio" {
+        .Some(.LmStudio)
+    } else {
+        .None
+    }
+    let .Some(prov) = prov_opt else {
+        bloodbath.ui.print_warning("Unchanged.")
+        return
+    }
+    let ok: bool = try { cfg.set_llm_provider(prov)?; true } catch { std.sys.IoError { .. } => false }
+    if ok {
+        bloodbath.ui.print_success("Active provider set to ${prov.as_env_value()}.")
+    } else {
+        bloodbath.ui.print_error("Failed to save provider setting.")
+    }
+}
+
+priv fn menu_configure_groq(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson_bold("Groq Settings")} (model: ${cfg.groq_model}, Jev: ${if cfg.groq_jev_routing { "on" } else { "off" }})\n")
+    bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1. Set GROQ_API_KEY\n  2. Set Groq model (from catalog or custom)\n  3. Toggle Groq Jev routing\n  4. Set Groq Jev 4-tier models\n  0. Back\n")}")
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Groq [0-4]>") else { return }
+    let t = raw.trim()
+    if t == "1" {
+        if bloodbath.ui.prompt_line(mut reader, "Enter GROQ_API_KEY:") is .Some(key) && !key.trim().is_empty() {
+            let ok: bool = try { cfg.set_groq_api_key(key.trim())?; true } catch { std.sys.IoError { .. } => false }
+            if ok { bloodbath.ui.print_success("Saved GROQ_API_KEY and activated Groq.") }
+            else { bloodbath.ui.print_error("Failed to persist GROQ_API_KEY.") }
+        }
+    } else if t == "2" {
+        let catalog = match cfg.groq_api_key {
+            .Some(k) => try {
+                bloodbath.client.fetch_provider_catalog(GROQ_BASE_URL, k, cfg.cache_dir, "groq_models.json", false, false)?
+            } catch {
+                bloodbath.client.LlmError.RateLimited { .. }
+                | bloodbath.client.LlmError.ContextLengthExceeded { .. }
+                | bloodbath.client.LlmError.InvalidRequest { .. }
+                | bloodbath.client.LlmError.AuthFailed { .. }
+                | bloodbath.client.LlmError.ServerError { .. }
+                | bloodbath.client.LlmError.Transport { .. }
+                | bloodbath.client.LlmError.MalformedStream { .. } => bloodbath.client.default_groq_catalog()
+            }
+            .None => bloodbath.client.default_groq_catalog(),
+        }
+        let max_show = if catalog.len() > 12u64 { 12u64 } else { catalog.len() }
+        for i in 0u64..max_show {
+            bloodbath.ui.write_out_quiet("${bloodbath.ui.red_dim("  ${i + 1u64}. ${catalog[i].id} (ctx ${catalog[i].context_window})")}\n")
+        }
+        if bloodbath.ui.prompt_line(mut reader, "Pick number or enter model ID:") is .Some(ans) {
+            let chosen = resolve_catalog_pick(catalog, ans.trim())
+            if !chosen.is_empty() {
+                let ok: bool = try { cfg.set_groq_model(chosen)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+                }
+                if ok { bloodbath.ui.print_success("Groq model set to ${cfg.groq_model}.") }
+            }
+        }
+    } else if t == "3" {
+        let next = !cfg.groq_jev_routing
+        let ok: bool = try { cfg.set_groq_jev_routing(next)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { bloodbath.ui.print_success("Groq Jev routing: ${if next { "on" } else { "off" }}.") }
+    } else if t == "4" {
+        let prep = prompt_default(mut reader, "prep tier", cfg.groq_jev_models.prep)
+        let code = prompt_default(mut reader, "code tier", cfg.groq_jev_models.code)
+        let hard = prompt_default(mut reader, "code-hard tier", cfg.groq_jev_models.code_hard)
+        let quick = prompt_default(mut reader, "quick tier", cfg.groq_jev_models.quick)
+        let ok: bool = try {
+            cfg.set_groq_jev_models(bloodbath.client.TierModels { prep, code, code_hard: hard, quick })?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+        }
+        if ok { bloodbath.ui.print_success("Updated Groq Jev tier models.") }
+    }
+}
+
+priv fn menu_configure_openrouter(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson_bold("OpenRouter Settings")} (model: ${cfg.openrouter_model}, Jev: ${if cfg.jev_routing { "on" } else { "off" }})\n")
+    bloodbath.ui.write_out_quiet("${bloodbath.ui.red_crimson("  1. Set OPENROUTER_API_KEY\n  2. Set OpenRouter model\n  3. Toggle OpenRouter Jev routing\n  4. Set OpenRouter Jev 4-tier models\n  0. Back\n")}")
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "OpenRouter [0-4]>") else { return }
+    let t = raw.trim()
+    if t == "1" {
+        if bloodbath.ui.prompt_line(mut reader, "Enter OPENROUTER_API_KEY:") is .Some(key) && !key.trim().is_empty() {
+            let ok: bool = try { cfg.set_openrouter_api_key(key.trim())?; cfg.set_llm_provider(.OpenRouter)?; true } catch {
+                std.sys.IoError { .. } => false,
+                bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+            }
+            if ok { bloodbath.ui.print_success("Saved OPENROUTER_API_KEY and activated OpenRouter.") }
+        }
+    } else if t == "2" {
+        if bloodbath.ui.prompt_line(mut reader, "Enter OpenRouter model ID (current: ${cfg.openrouter_model}):") is .Some(m) && !m.trim().is_empty() {
+            if bloodbath.client.validate_model_id_syntax(m) is .Some(err) {
+                bloodbath.ui.print_error(err)
+            } else {
+                let ok: bool = try { cfg.set_openrouter_model(m.trim())?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+                }
+                if ok { bloodbath.ui.print_success("OpenRouter model set to ${cfg.openrouter_model}.") }
+            }
+        }
+    } else if t == "3" {
+        let next = !cfg.jev_routing
+        let ok: bool = try { cfg.set_jev_routing(next)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { bloodbath.ui.print_success("OpenRouter Jev routing: ${if next { "on" } else { "off" }}.") }
+    } else if t == "4" {
+        let prep = prompt_default(mut reader, "prep tier", cfg.jev_model_prep)
+        let code = prompt_default(mut reader, "code tier", cfg.jev_model_code)
+        let hard = prompt_default(mut reader, "code-hard tier", cfg.jev_model_code_hard)
+        let quick = prompt_default(mut reader, "quick tier", cfg.jev_model_quick)
+        let ok: bool = try {
+            cfg.set_jev_models(bloodbath.client.TierModels { prep, code, code_hard: hard, quick })?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+        }
+        if ok { bloodbath.ui.print_success("Updated OpenRouter Jev tier models.") }
+    }
+}
+
+priv fn menu_configure_lm_studio(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let url = prompt_default(mut reader, "LM Studio base URL", cfg.lm_studio_base_url)
+    let key = prompt_default(mut reader, "LM Studio API key", cfg.lm_studio_api_key ?? DEFAULT_LM_STUDIO_API_KEY)
+    let model = prompt_default(mut reader, "LM Studio model ID", cfg.lm_studio_model ?? "local-model")
+    let ok: bool = try { cfg.apply_lm_studio_profile(url, key, model)?; true } catch {
+        std.sys.IoError { .. } => false,
+        bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+    }
+    if ok {
+        bloodbath.ui.print_success("Configured and activated LM Studio (${url}, model ${model}).")
+    } else {
+        bloodbath.ui.print_error("Failed to save LM Studio profile.")
+    }
+}
+
+priv fn menu_configure_thinking(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if bloodbath.ui.prompt_line(mut reader, "Thinking effort (default / low / medium / high):") is .Some(raw) {
+        let t = std.text.ascii_lower_str(raw.trim())
+        let eff: Option<str> = if t.is_empty() || t == "default" { .None } else { .Some(t) }
+        let ok: bool = try { cfg.set_reasoning_effort(eff)?; true } catch {
+            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+            std.sys.IoError { .. } => { bloodbath.ui.print_error("Failed to write .env"); false }
+        }
+        if ok {
+            bloodbath.ui.print_success("Thinking effort: ${format_thinking_indicator(cfg.active_model_id(), cfg.reasoning_effort)}.")
+        }
+    }
+}
+
+priv fn menu_configure_lsp(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Toggle Blood LSP (currently ${if cfg.blood_lsp_enabled { "on" } else { "off" }})\n  2. Set LSP command (currently `${cfg.blood_lsp_command}`)\n  3. Set LSP root override\n  0. Back\n")}")
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "LSP [0-3]>") else { return }
+    let t = raw.trim()
+    if t == "1" {
+        let next = !cfg.blood_lsp_enabled
+        let ok: bool = try { cfg.set_blood_lsp_enabled(next)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { bloodbath.ui.print_success("Blood LSP ${if next { "enabled" } else { "disabled" }}.") }
+    } else if t == "2" {
+        let cmd = prompt_default(mut reader, "Blood LSP command", cfg.blood_lsp_command)
+        let ok: bool = try { cfg.set_blood_lsp_command(cmd)?; true } catch {
+            std.sys.IoError { .. } => false,
+            bloodbath.client.AppError { msg } => { bloodbath.ui.print_error(msg); false }
+        }
+        if ok { bloodbath.ui.print_success("Blood LSP command set to `${cfg.blood_lsp_command}`.") }
+    } else if t == "3" {
+        if bloodbath.ui.prompt_line(mut reader, "Blood LSP root (blank to clear):") is .Some(r) {
+            let opt: Option<str> = if r.trim().is_empty() { .None } else { .Some(r.trim()) }
+            let ok: bool = try { cfg.set_blood_lsp_root(opt)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { bloodbath.ui.print_success("Updated Blood LSP root.") }
+        }
+    }
+}
+
+priv fn menu_configure_serpapi(mut cfg: Config, mut reader: bloodbath.ui.StdinReader) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if bloodbath.ui.prompt_line(mut reader, "Enter SERPAPI_KEY (blank to clear):") is .Some(k) {
+        let ok: bool = try { cfg.set_serpapi_key(k)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { bloodbath.ui.print_success("Updated SERPAPI_KEY.") }
+    }
+}
+
+priv fn menu_project_knowledge(
+    ctx: bloodbath.project.ProjectContext,
+    mut mem: Option<MemoryStore>,
+    mut reader: bloodbath.ui.StdinReader,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    bloodbath.ui.write_out_quiet("\n${bloodbath.ui.red_crimson("  1. Refresh project index (index.md)\n  2. View project docs (.bloodbath/docs.md)\n  3. Add note to project docs\n  4. Clear project docs\n  5. Run autoDream memory consolidation now\n  6. Clear project memory\n  0. Back\n")}")
+    let .Some(raw) = bloodbath.ui.prompt_line(mut reader, "Knowledge [0-6]>") else { return }
+    let t = raw.trim()
+    if t == "1" {
+        let msg = try { bloodbath.project.generate_index(ctx, false, false)? } catch {
+            bloodbath.client.AppError { msg } => msg,
+            std.sys.IoError { .. } | std.Malformed { .. } => "Failed to generate index.md.",
+        }
+        bloodbath.ui.print_info(msg)
+    } else if t == "2" {
+        let docs = try { bloodbath.project.read_docs(ctx.root)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        match docs {
+            .Some(d) => bloodbath.ui.println_red(d),
+            .None => bloodbath.ui.print_info("No project docs found."),
+        }
+    } else if t == "3" {
+        if bloodbath.ui.prompt_line(mut reader, "Note text:") is .Some(note) && !note.trim().is_empty() {
+            let ok: bool = try { bloodbath.project.add_docs(ctx.root, note.trim())?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+            if ok { bloodbath.ui.print_success("Added project doc note.") }
+        }
+    } else if t == "4" {
+        let ok: bool = try { bloodbath.project.clear_docs(ctx.root)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { bloodbath.ui.print_success("Cleared project docs.") }
+    } else if t == "5" {
+        if mem is .Some(store) {
+            let outcome_opt: Option<DreamOutcome> = try { .Some(store.maybe_run_dream(true)?) } catch { std.sys.IoError { .. } => .None }
+            match outcome_opt {
+                .Some(o) => bloodbath.ui.print_success("autoDream: ${o.reason} (${o.sessions_consolidated} session(s))."),
+                .None => bloodbath.ui.print_error("autoDream failed."),
+            }
+        }
+    } else if t == "6" {
+        if mem is .Some(store) {
+            let ok: bool = try { store.clear_all()?; true } catch { std.sys.IoError { .. } => false }
+            if ok { bloodbath.ui.print_success("Cleared project memory.") }
+        }
+    }
+}
+
+priv fn menu_test_connection(cfg: Config) needs { std.sys.Env, std.sys.Stdio, http.Client } {
+    let .Some((key, base, model)) = cfg.effective_chat_params() else {
+        bloodbath.ui.print_error("Active provider is missing API key or model configuration.")
+        return
+    }
+    let client = bloodbath.client.LlmClient.new(key, base, model, cfg.request_tuning())
+    let ok: bool = try { client.test_connection()? } catch {
+        e => {
+            bloodbath.ui.print_error("Connection failed: ${e.message()}")
+            return
+        }
+    }
+    if ok {
+        bloodbath.ui.print_success("Connected to ${cfg.llm_provider.as_env_value()} (${base}, model ${model}).")
+    }
+}
+
+priv fn prompt_default(mut reader: bloodbath.ui.StdinReader, label: str, current: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    match bloodbath.ui.prompt_line(mut reader, "${label} [${current}]:") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => current.clone(),
+    }
+}
+
+priv fn resolve_catalog_pick(catalog: Vec<bloodbath.client.ModelInfo>, input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let num_opt: Option<u64> = try { .Some(std.num.parse_u64(input)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    if num_opt is .Some(n) && n >= 1u64 && n <= catalog.len() {
+        return catalog[n - 1u64].id.clone()
+    }
+    input.clone()
+}

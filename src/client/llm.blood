@@ -1,0 +1,505 @@
+/// OpenAI-compatible streaming chat client for Groq, OpenRouter, and LM Studio.
+namespace bloodbath.client
+
+/// Snapshot of provider rate-limit headers from the latest response.
+@derive(Copy, std.Eq)
+pub struct RateLimitInfo {
+    pub remaining_tokens: Option<u32> = .None,
+    pub limit_tokens: Option<u32> = .None,
+    pub reset_tokens_secs: Option<u64> = .None,
+    pub remaining_requests: Option<u32> = .None,
+    pub retry_after_secs: Option<u64> = .None,
+}
+
+/// Typed LLM failure categories for retry, fallback, compaction, and recovery.
+@derive(std.Eq, std.Show)
+pub enum LlmError {
+    RateLimited { retry_after_secs: u64, msg: str },
+    ContextLengthExceeded { msg: str },
+    InvalidRequest { status: u16, msg: str },
+    AuthFailed { status: u16, msg: str },
+    ServerError { status: u16, msg: str },
+    Transport { msg: str },
+    MalformedStream { msg: str },
+}
+
+pub fn LlmError.message(e: LlmError) -> str {
+    match e {
+        .RateLimited { msg, .. } => msg.clone(),
+        .ContextLengthExceeded { msg } => msg.clone(),
+        .InvalidRequest { msg, .. } => msg.clone(),
+        .AuthFailed { msg, .. } => msg.clone(),
+        .ServerError { msg, .. } => msg.clone(),
+        .Transport { msg } => msg.clone(),
+        .MalformedStream { msg } => msg.clone(),
+    }
+}
+
+/// Aggregated result of a completed streaming turn.
+pub struct StreamTurnResult {
+    pub content: str,
+    pub reasoning: str,
+    pub reasoning_summaries: Vec<str>,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<str>,
+    pub usage: Option<Usage>,
+    pub rate_limits: RateLimitInfo,
+}
+
+/// Stateless-per-call client configuration with mutable latest rate-limit telemetry.
+pub struct LlmClient {
+    pub api_key: str,
+    pub base_url: str,
+    pub model: str,
+    pub tuning: RequestTuning,
+    pub is_groq: bool,
+    pub is_openrouter: bool,
+    pub last_rate_limits: RateLimitInfo = RateLimitInfo {},
+}
+
+pub fn LlmClient.new(
+    api_key: str,
+    base_url: str,
+    model: str,
+    tuning: RequestTuning,
+) -> LlmClient {
+    let low = std.text.ascii_lower_str(base_url)
+    LlmClient {
+        api_key: api_key.clone(),
+        base_url: trim_trailing_slash(base_url),
+        model: model.clone(),
+        tuning: tuning.clone(),
+        is_groq: low.contains("groq.com"),
+        is_openrouter: low.contains("openrouter.ai"),
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out = s.trim()
+    loop (cur: str = out) {
+        if cur.ends_with("/") && cur.len() > 1u64 {
+            continue(cur[0u64..(cur.len() - 1u64)].clone())
+        }
+        break cur
+    }
+}
+
+/// Parse duration headers such as `"1m30s"`, `"450ms"`, `"12.5s"`, or plain seconds `"6"`.
+pub fn parse_reset_duration_secs(raw: str) -> Option<u64> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() {
+        return .None
+    }
+    let plain_opt: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    if plain_opt is .Some(plain) {
+        return .Some(plain)
+    }
+    let total_ms: u64 = 0u64
+    let cur_num: str = ""
+    let i: u64 = 0u64
+    let matched_any: bool = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b >= '0' && b <= '9') || b == '.' {
+            cur_num.push(s[i..(i + 1u64)])
+            i += 1u64
+        } else {
+            let unit: str = ""
+            while i < s.len() && s.byte(i) >= 'a' && s.byte(i) <= 'z' {
+                unit.push(s[i..(i + 1u64)])
+                i += 1u64
+            }
+            if !cur_num.is_empty() {
+                let val = try { std.num.parse_f64(cur_num)? } catch { std.Malformed { .. } => 0.0 }
+                if unit == "h" {
+                    total_ms += (val * 3_600_000.0).to_u64()
+                    matched_any = true
+                } else if unit == "m" {
+                    total_ms += (val * 60_000.0).to_u64()
+                    matched_any = true
+                } else if unit == "ms" {
+                    total_ms += val.to_u64()
+                    matched_any = true
+                } else if unit == "s" || unit.is_empty() {
+                    total_ms += (val * 1_000.0).to_u64()
+                    matched_any = true
+                }
+                cur_num = ""
+            }
+        }
+    }
+    if !cur_num.is_empty() {
+        let val = try { std.num.parse_f64(cur_num)? } catch { std.Malformed { .. } => 0.0 }
+        total_ms += (val * 1_000.0).to_u64()
+        matched_any = true
+    }
+    if !matched_any {
+        return .None
+    }
+    .Some((total_ms + 999u64) / 1_000u64)
+}
+
+pub fn extract_rate_limits(headers: http.ClientHeaders) -> RateLimitInfo {
+    let rem_tok: Option<u32> = match headers.get("x-ratelimit-remaining-tokens") {
+        .Some(v) => try { .Some(std.num.parse_u64(v.trim())?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        .None => .None,
+    }
+    let lim_tok: Option<u32> = match headers.get("x-ratelimit-limit-tokens") {
+        .Some(v) => try { .Some(std.num.parse_u64(v.trim())?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        .None => .None,
+    }
+    let rem_req: Option<u32> = match headers.get("x-ratelimit-remaining-requests") {
+        .Some(v) => try { .Some(std.num.parse_u64(v.trim())?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+        .None => .None,
+    }
+    let reset_tok: Option<u64> = match headers.get("x-ratelimit-reset-tokens") {
+        .Some(v) => parse_reset_duration_secs(v),
+        .None => .None,
+    }
+    let retry_after: Option<u64> = match headers.get("retry-after") {
+        .Some(v) => parse_reset_duration_secs(v),
+        .None => .None,
+    }
+    RateLimitInfo {
+        remaining_tokens: rem_tok,
+        limit_tokens: lim_tok,
+        reset_tokens_secs: reset_tok,
+        remaining_requests: rem_req,
+        retry_after_secs: retry_after,
+    }
+}
+
+pub fn build_chat_request_body(
+    client: LlmClient,
+    messages: Vec<Message>,
+    tools: Option<Vec<Tool>>,
+    stream: bool,
+) -> str {
+    let o = std.json.object()
+    o.push("model", json_str_val(client.model))
+    let msg_vals: Vec<std.json.Value> = []
+    for m in messages {
+        msg_vals.push(message_to_json(m))
+    }
+    o.push("messages", json_list(msg_vals))
+    o.push("stream", json_bool_val(stream))
+    if stream {
+        let so = std.json.object()
+        so.push("include_usage", json_bool_val(true))
+        o.push("stream_options", so.finish())
+    }
+    if client.tuning.max_completion_tokens > 0u32 {
+        o.push("max_completion_tokens", std.json.Value.from_u64(client.tuning.max_completion_tokens.to_u64()))
+    }
+    o.push("temperature", std.json.Value.from_f64(client.tuning.temperature))
+
+    if bloodbath.effective_reasoning_effort(client.model, client.tuning.reasoning_effort.clone()) is .Some(effort) {
+        o.push("reasoning_effort", json_str_val(effort))
+    }
+    if client.is_groq {
+        if client.tuning.service_tier is .Some(tier) && !tier.is_empty() && tier != "auto" {
+            o.push("service_tier", json_str_val(tier))
+        }
+    }
+    if tools is .Some(tlist) && !tlist.is_empty() {
+        let tvals: Vec<std.json.Value> = []
+        for t in tlist {
+            tvals.push(tool_to_json(t))
+        }
+        o.push("tools", json_list(tvals))
+        o.push("tool_choice", json_str_val("auto"))
+    }
+    o.finish().encode()
+}
+
+pub fn build_http_post(client: LlmClient, path_suffix: str, body: str, streaming: bool) -> http.ClientRequest fails { LlmError } {
+    let url = "${client.base_url}${path_suffix}"
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+    req = if streaming {
+        req.with_timeout(http.ClientTimeout.streaming())
+    } else {
+        req.with_timeout(http.ClientTimeout.default())
+    }
+    req = try { req.with_bearer(client.api_key)? } catch {
+        _ => fail LlmError.Transport { msg: "Invalid API key header value" }
+    }
+    req = try { req.with_header("Accept", if streaming { "text/event-stream" } else { "application/json" })? } catch {
+        _ => fail LlmError.Transport { msg: "Invalid Accept header" }
+    }
+    if client.is_openrouter {
+        req = try { req.with_header("HTTP-Referer", "https://github.com/SampleBias/BloodBath")? } catch {
+            _ => fail LlmError.Transport { msg: "Invalid Referer header" }
+        }
+        req = try { req.with_header("X-Title", "Blood Bath")? } catch {
+            _ => fail LlmError.Transport { msg: "Invalid X-Title header" }
+        }
+    }
+    req
+}
+
+pub fn classify_http_error(status: u16, body: str, rl: RateLimitInfo) -> LlmError {
+    let detail = extract_error_message(body)
+    let low = std.text.ascii_lower_str(detail)
+    if status == 429u16 || low.contains("rate limit") || low.contains("tokens per minute") || low.contains("too many requests") {
+        let wait_s = rl.retry_after_secs ?? rl.reset_tokens_secs ?? 15u64
+        return .RateLimited { retry_after_secs: wait_s, msg: "HTTP ${status}: ${detail}" }
+    }
+    if status == 401u16 || status == 403u16 {
+        return .AuthFailed { status, msg: "HTTP ${status}: ${detail}" }
+    }
+    if status == 413u16
+        || low.contains("context length")
+        || low.contains("maximum context")
+        || low.contains("too many tokens")
+        || low.contains("reduce the length")
+        || low.contains("prompt is too long")
+        || low.contains("request too large")
+    {
+        return .ContextLengthExceeded { msg: "HTTP ${status}: ${detail}" }
+    }
+    if status >= 500u16 {
+        return .ServerError { status, msg: "HTTP ${status}: ${detail}" }
+    }
+    .InvalidRequest { status, msg: "HTTP ${status}: ${detail}" }
+}
+
+priv fn extract_error_message(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return "(empty response body)"
+    }
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    if val_opt is .Some(val) {
+        if val.get_view("error") is .Some(ev) {
+            let e = ev.to_owned()
+            if json_field_str(e, "message") is .Some(m) {
+                return m
+            }
+            if e.as_str() is .Some(s) {
+                return s
+            }
+        }
+        if json_field_str(val, "message") is .Some(m) {
+            return m
+        }
+    }
+    if trimmed.len() > 400u64 {
+        let cut = trimmed.floor_char_boundary(400u64)
+        "${trimmed[0u64..cut]}..."
+    } else {
+        trimmed
+    }
+}
+
+priv struct ToolCallAcc {
+    id: str,
+    call_type: str,
+    name: str,
+    arguments: str,
+}
+
+/// Stream a chat completion over SSE, invoking `on_chunk` as each chunk arrives and returning
+/// the assembled content, reasoning, tool calls, finish reason, usage, and rate limits.
+pub fn LlmClient.send_chat_stream(
+    mut client: LlmClient,
+    messages: Vec<Message>,
+    tools: Option<Vec<Tool>>,
+    on_chunk: |StreamChunk|,
+) -> StreamTurnResult needs { http.Client } fails { LlmError } {
+    let body = build_chat_request_body(client, messages, tools, true)
+    let req = build_http_post(client, "/chat/completions", body, true)?
+    let opened = try { http.Client.open(req)? } catch {
+        e => fail LlmError.Transport { msg: "HTTP request failed: ${e}" }
+    }
+    let (status, headers, handle) = opened.into_parts()
+    defer http.Client.close_body_quiet(move handle)
+
+    let rl = extract_rate_limits(headers)
+    client.last_rate_limits = rl
+
+    if status < 200u16 || status >= 300u16 {
+        let err_vec: Vec<u8> = []
+        loop {
+            let chunk = try { http.Client.read_body(mut handle, 16_384u64)? } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => break
+            }
+            for b in chunk.data {
+                err_vec.push(b)
+            }
+            if chunk.done || err_vec.len() > 65_536u64 {
+                break
+            }
+        }
+        let err_bytes = std.bytes.Bytes.from_vec(move err_vec)
+        let err_text = err_bytes.to_str() ?? "(non-utf8 error body)"
+        fail classify_http_error(status, err_text, rl)
+    }
+
+    let parser = http.SseParser.new()
+    let full_content: str = ""
+    let full_reasoning: str = ""
+    let summaries: Vec<str> = []
+    let accs: Vec<ToolCallAcc> = []
+    let finish_reason: Option<str> = .None
+    let usage: Option<Usage> = .None
+    let done_marker: bool = false
+
+    loop {
+        if done_marker {
+            break
+        }
+        let chunk = try { http.Client.read_body(mut handle, 16_384u64)? } catch {
+            e => fail LlmError.Transport { msg: "SSE read failed: ${e}" }
+        }
+        if !chunk.data.is_empty() {
+            let bytes_view = chunk.data.view_of()
+            let at: u64 = 0u64
+            loop {
+                let ev_opt = try { parser.step(bytes_view, mut at)? } catch {
+                    _ => fail LlmError.MalformedStream { msg: "Malformed SSE stream" }
+                }
+                let .Some(ev) = ev_opt else { break }
+                let data = ev.data.trim()
+                if data.is_empty() {
+                    continue
+                }
+                if data == "[DONE]" {
+                    done_marker = true
+                    break
+                }
+                let parsed_opt: Option<StreamChunk> = try { .Some(parse_stream_chunk(data)?) } catch {
+                    std.json.Bad { .. } => .None
+                }
+                let .Some(sc) = parsed_opt else { continue }
+                if sc.usage is .Some(u) {
+                    usage = .Some(u)
+                }
+                for choice in sc.choices {
+                    if choice.finish_reason is .Some(fr) && !fr.is_empty() {
+                        finish_reason = .Some(fr.clone())
+                    }
+                    if choice.delta.content is .Some(c) {
+                        full_content.push(c)
+                    }
+                    if choice.delta.reasoning_content is .Some(r) {
+                        full_reasoning.push(r)
+                    }
+                    for s in choice.delta.reasoning_summaries {
+                        summaries.push(s.clone())
+                    }
+                    for tcd in choice.delta.tool_calls {
+                        while accs.len() <= tcd.index {
+                            accs.push(ToolCallAcc { id: "", call_type: "function", name: "", arguments: "" })
+                        }
+                        if tcd.id is .Some(id) && !id.is_empty() {
+                            accs[tcd.index].id = id.clone()
+                        }
+                        if tcd.call_type is .Some(ct) && !ct.is_empty() {
+                            accs[tcd.index].call_type = ct.clone()
+                        }
+                        if tcd.function is .Some(fd) {
+                            if fd.name is .Some(nm) {
+                                accs[tcd.index].name.push(nm)
+                            }
+                            if fd.arguments is .Some(args) {
+                                accs[tcd.index].arguments.push(args)
+                            }
+                        }
+                    }
+                }
+                on_chunk(sc)
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+
+    let final_tools: Vec<ToolCall> = []
+    let idx: u64 = 0u64
+    for a in accs {
+        if !a.name.trim().is_empty() {
+            let call_id = if a.id.is_empty() { "call_${idx}" } else { a.id.clone() }
+            final_tools.push(ToolCall {
+                id: call_id,
+                call_type: a.call_type.clone(),
+                function: FunctionCall {
+                    name: a.name.clone(),
+                    arguments: a.arguments.clone(),
+                },
+            })
+        }
+        idx += 1u64
+    }
+
+    StreamTurnResult {
+        content: full_content,
+        reasoning: full_reasoning,
+        reasoning_summaries: summaries,
+        tool_calls: final_tools,
+        finish_reason,
+        usage,
+        rate_limits: rl,
+    }
+}
+
+/// Non-streaming chat completion (used for compaction summarization and one-shot calls).
+pub fn LlmClient.send_chat_completion(
+    mut client: LlmClient,
+    messages: Vec<Message>,
+) -> (str, Option<Usage>) needs { http.Client } fails { LlmError } {
+    let body = build_chat_request_body(client, messages, .None, false)
+    let req = build_http_post(client, "/chat/completions", body, false)?
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail LlmError.Transport { msg: "HTTP request failed: ${e}" }
+    }
+    let rl = extract_rate_limits(resp.headers)
+    client.last_rate_limits = rl
+    let text_bytes = std.bytes.Bytes.from_vec(resp.body.clone())
+    let resp_text = text_bytes.to_str() ?? ""
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail classify_http_error(resp.status, resp_text, rl)
+    }
+    let root = try { std.json.Value.parse(resp_text)? } catch {
+        e => fail LlmError.MalformedStream { msg: "Invalid completion JSON: ${e}" }
+    }
+    let usage: Option<Usage> = match root.get_view("usage") {
+        .Some(u) => parse_usage(u.to_owned()),
+        .None => .None,
+    }
+    let content: str = ""
+    if root.get_view("choices") is .Some(cv) {
+        let arr = cv.to_owned()
+        if arr.is_array() && arr.len() > 0u64 {
+            if arr.at_view(0u64) is .Some(c0) {
+                if c0.to_owned().get_view("message") is .Some(mv) {
+                    content = json_field_str(mv.to_owned(), "content") ?? ""
+                }
+            }
+        }
+    }
+    (content, usage)
+}
+
+/// Test connectivity against `/models` on the configured provider.
+pub fn LlmClient.test_connection(client: LlmClient) -> bool needs { http.Client } fails { LlmError } {
+    let url = "${client.base_url}/models"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout.default())
+    req = try { req.with_bearer(client.api_key)? } catch {
+        _ => fail LlmError.Transport { msg: "Invalid API key header" }
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        e => fail LlmError.Transport { msg: "Connection test failed: ${e}" }
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        true
+    } else {
+        let rl = extract_rate_limits(resp.headers)
+        let tb = std.bytes.Bytes.from_vec(resp.body.clone())
+        fail classify_http_error(resp.status, tb.to_str() ?? "", rl)
+    }
+}

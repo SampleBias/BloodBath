@@ -1,0 +1,772 @@
+/// Configuration, provider profiles, Jev routing tiers, and dual-.env persistence.
+namespace bloodbath
+
+pub const DEFAULT_LM_STUDIO_BASE_URL: str = "http://127.0.0.1:1234/v1"
+pub const DEFAULT_LM_STUDIO_API_KEY: str = "lm-studio"
+pub const DEFAULT_BLOOD_LSP_COMMAND: str = "blood lsp --stdio"
+
+pub const GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+pub const OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+pub const DEFAULT_OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+pub const DEFAULT_JEV_MODEL_PREP: str = "~anthropic/claude-opus-latest"
+pub const DEFAULT_JEV_MODEL_CODE: str = "moonshotai/kimi-k2.7-code"
+pub const DEFAULT_JEV_MODEL_CODE_HARD: str = "openai/gpt-5.3-codex"
+pub const DEFAULT_JEV_MODEL_QUICK: str = "~google/gemini-flash-latest"
+pub const DEFAULT_GROQ_MODEL: str = "openai/gpt-oss-120b"
+pub const DEFAULT_GROQ_FAST_MODEL: str = "openai/gpt-oss-20b"
+pub const DEFAULT_GROQ_RATE_LIMIT_FALLBACK_MODEL: str = "openai/gpt-oss-20b"
+pub const DEFAULT_GROQ_COMPOUND_MODEL: str = "groq/compound"
+pub const DEFAULT_GROQ_COMPOUND_MINI_MODEL: str = "groq/compound-mini"
+pub const DEFAULT_CONTEXT_TOKEN_BUDGET: u32 = 36_000u32
+pub const DEFAULT_RETRY_CONTEXT_TOKEN_BUDGET: u32 = 18_000u32
+pub const DEFAULT_MAX_COMPLETION_TOKENS: u32 = 8_192u32
+pub const DEFAULT_TEMPERATURE: f64 = 0.3
+pub const DEFAULT_MAX_TOOL_ROUNDS: u32 = 48u32
+pub const DEFAULT_GROQ_SERVICE_TIER: str = "auto"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LlmProvider {
+    Groq,
+    LmStudio,
+    OpenRouter,
+}
+
+pub fn LlmProvider.parse(s: str) -> Option<LlmProvider> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "groq" {
+        .Some(.Groq)
+    } else if low == "lmstudio" || low == "lm_studio" || low == "lm-studio" {
+        .Some(.LmStudio)
+    } else if low == "openrouter" || low == "open-router" || low == "open_router" {
+        .Some(.OpenRouter)
+    } else {
+        .None
+    }
+}
+
+pub fn LlmProvider.as_env_value(p: LlmProvider) -> str {
+    match p {
+        .Groq => "groq",
+        .LmStudio => "lmstudio",
+        .OpenRouter => "openrouter",
+    }
+}
+
+pub fn normalize_base_url(url: str) -> str {
+    let s = url.trim()
+    loop (cur: str = s) {
+        if cur.ends_with("/") && cur.len() > 1u64 {
+            continue(cur[0u64..(cur.len() - 1u64)].clone())
+        }
+        break cur
+    }
+}
+
+pub fn parse_bool_env(value: str) -> bool {
+    let low = std.text.ascii_lower_str(value.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+/// Parse a `.env` file into a map of key -> unquoted value.
+pub fn parse_dotenv_str(content: str) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let body = if line.starts_with("export ") {
+            line[7u64..line.len()].trim()
+        } else {
+            line
+        }
+        let eq_pos = body.find("=") catch { std.NotFound { .. } => body.len() }
+        if eq_pos < body.len() {
+            let key = body[0u64..eq_pos].trim()
+            if key.is_empty() {
+                continue
+            }
+            let val_raw = body[(eq_pos + 1u64)..body.len()].trim()
+            let val = unquote_env_value(val_raw)
+            map.insert(key, val)
+        }
+    }
+    map
+}
+
+priv fn unquote_env_value(s: str) -> str {
+    if s.len() >= 2u64 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner = s[1u64..(s.len() - 1u64)]
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < inner.len() {
+            if inner.byte(i) == '\\' && i + 1u64 < inner.len() {
+                let next = inner.byte(i + 1u64)
+                if next == '"' {
+                    out.push("\"")
+                } else if next == '\\' {
+                    out.push("\\")
+                } else if next == 'n' {
+                    out.push("\n")
+                } else {
+                    out.push(inner[i..(i + 2u64)])
+                }
+                i += 2u64
+            } else {
+                let dec = std.text.decode_char(inner, i)
+                out.push(inner[i..(i + dec.len)])
+                i += dec.len
+            }
+        }
+        return out
+    }
+    if s.len() >= 2u64 && s.starts_with("'") && s.ends_with("'") {
+        return s[1u64..(s.len() - 1u64)].clone()
+    }
+    s.clone()
+}
+
+pub fn format_env_value(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    let needs_quote: bool = false
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == '"' || b == '\'' {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote {
+        return value.clone()
+    }
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// Update or append `key=value` in a `.env` file while preserving comments and other keys.
+pub fn merge_env_file(path: str, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let formatted = format_env_value(value)
+    let new_line = "${key}=${formatted}"
+    let lines: Vec<str> = []
+    let replaced: bool = false
+
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let raw_bytes = std.sys.Fs.read(path)?
+        let content = std.text.from_utf8_lossy(raw_bytes.view_of())
+        for line in content.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                lines.push(line.clone())
+                continue
+            }
+            let eq_pos = line.find("=") catch { std.NotFound { .. } => line.len() }
+            if eq_pos < line.len() {
+                let k = line[0u64..eq_pos].trim()
+                if k == key {
+                    lines.push(new_line.clone())
+                    replaced = true
+                    continue
+                }
+            }
+            lines.push(line.clone())
+        }
+    }
+    if !replaced {
+        if !lines.is_empty() {
+            let last = lines[lines.len() - 1u64]
+            if !last.trim().is_empty() {
+                lines.push("")
+            }
+        }
+        lines.push(new_line)
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        let parent_str = parent.to_owned()
+        if !parent_str.is_empty() {
+            std.sys.Fs.make_dir_all(parent_str)?
+        }
+    }
+    std.sys.write_text(path, out)?
+}
+
+pub struct Config {
+    pub llm_provider: LlmProvider,
+    pub groq_api_key: Option<str>,
+    pub groq_model: str,
+    pub groq_jev_routing: bool,
+    pub groq_jev_models: bloodbath.client.TierModels,
+    pub groq_rate_limit_fallback_model: str,
+    pub groq_compound_model: str,
+    pub groq_compound_mini_model: str,
+    pub compound_enabled: bool,
+    pub lm_studio_base_url: str,
+    pub lm_studio_api_key: Option<str>,
+    pub lm_studio_model: Option<str>,
+    pub openrouter_api_key: Option<str>,
+    pub openrouter_model: str,
+    pub jev_routing: bool,
+    pub jev_model_prep: str,
+    pub jev_model_code: str,
+    pub jev_model_code_hard: str,
+    pub jev_model_quick: str,
+    pub env_file_path: str,
+    pub global_env_file_path: str,
+    pub data_dir: str,
+    pub messages_dir: str,
+    pub progress_dir: str,
+    pub cache_dir: str,
+    pub evidence_dir: str,
+    pub serpapi_key: Option<str>,
+    pub blood_lsp_enabled: bool,
+    pub blood_lsp_command: str,
+    pub blood_lsp_root: Option<str>,
+    pub context_token_budget: u32,
+    pub retry_context_token_budget: u32,
+    pub max_completion_tokens: u32,
+    pub temperature: f64,
+    pub reasoning_effort: Option<str>,
+    pub groq_service_tier: str,
+    pub groq_tpm_limit: u32,
+    pub max_tool_rounds: u32,
+    pub preload_reads: bool,
+    pub metrics_file: Option<str>,
+    pub env_overrides: Map<str, str>,
+}
+
+priv fn lookup_env(
+    key: str,
+    project_env: Map<str, str>,
+    global_env: Map<str, str>,
+) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) && !v.trim().is_empty() {
+        return .Some(v)
+    }
+    if project_env.get_view(key) is .Some(v) && !v.to_owned().trim().is_empty() {
+        return .Some(v.to_owned())
+    }
+    if global_env.get_view(key) is .Some(v) && !v.to_owned().trim().is_empty() {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn env_or(
+    key: str,
+    default_val: str,
+    project_env: Map<str, str>,
+    global_env: Map<str, str>,
+) -> str needs { std.sys.Env } {
+    match lookup_env(key, project_env, global_env) {
+        .Some(v) => v.trim(),
+        .None => default_val.clone(),
+    }
+}
+
+priv fn env_u32_or(
+    key: str,
+    default_val: u32,
+    project_env: Map<str, str>,
+    global_env: Map<str, str>,
+) -> u32 needs { std.sys.Env } {
+    let .Some(raw) = lookup_env(key, project_env, global_env) else { return default_val }
+    let parsed = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return default_val,
+    }
+    if parsed == 0u64 || parsed > 4_000_000_000u64 {
+        default_val
+    } else {
+        parsed.to_u32()
+    }
+}
+
+priv fn read_dotenv_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Map.new()
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Map.new(),
+        std.Malformed { .. } => return Map.new(),
+    }
+    parse_dotenv_str(text)
+}
+
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let home = std.sys.home_dir() ?? "."
+    let data_dir = std.path.join_in(std.path.host_flavor(), home, ".bloodbath")
+    Config.load_in(data_dir, true)?
+}
+
+pub fn Config.load_in(
+    data_dir: str,
+    load_credentials: bool,
+) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    std.sys.Fs.make_dir_all(data_dir)?
+    let messages_dir = std.path.join_in(flavor, data_dir, "messages")
+    let progress_dir = std.path.join_in(flavor, data_dir, "progress")
+    let cache_dir = std.path.join_in(flavor, data_dir, "cache")
+    let evidence_dir = std.path.join_in(flavor, data_dir, "evidence")
+    std.sys.Fs.make_dir_all(messages_dir)?
+    std.sys.Fs.make_dir_all(progress_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
+    std.sys.Fs.make_dir_all(evidence_dir)?
+
+    let global_env_file_path = std.path.join_in(flavor, data_dir, ".env")
+    let cwd = std.sys.cwd() catch { std.sys.IoError { .. } => "." }
+    let env_file_path = match std.sys.Env.var("BLOODBATH_ROOT") {
+        .Some(root) if !root.trim().is_empty() => std.path.join_in(flavor, root.trim(), ".env"),
+        _ => std.path.join_in(flavor, cwd, ".env"),
+    }
+
+    let project_env: Map<str, str> = if load_credentials { read_dotenv_map(env_file_path) } else { Map.new() }
+    let global_env: Map<str, str> = if load_credentials { read_dotenv_map(global_env_file_path) } else { Map.new() }
+
+    let llm_provider: LlmProvider = match lookup_env("BLOODBATH_LLM_PROVIDER", project_env, global_env) {
+        .Some(s) => LlmProvider.parse(s) ?? LlmProvider.Groq,
+        .None => LlmProvider.Groq,
+    }
+
+    let groq_api_key: Option<str> = if load_credentials { lookup_env("GROQ_API_KEY", project_env, global_env) } else { .None }
+    let serpapi_key: Option<str> = if load_credentials { lookup_env("SERPAPI_KEY", project_env, global_env) } else { .None }
+    let openrouter_api_key: Option<str> = if load_credentials { lookup_env("OPENROUTER_API_KEY", project_env, global_env) } else { .None }
+    let lm_studio_api_key: Option<str> = if load_credentials { lookup_env("LM_STUDIO_API_KEY", project_env, global_env) } else { .None }
+
+    let groq_model = env_or("GROQ_MODEL", DEFAULT_GROQ_MODEL, project_env, global_env)
+    let groq_jev_routing = match lookup_env("BLOODBATH_GROQ_JEV_ROUTING", project_env, global_env) {
+        .Some(s) => parse_bool_env(s),
+        .None => false,
+    }
+    let groq_jev_models = bloodbath.client.TierModels {
+        prep: env_or("BLOODBATH_GROQ_JEV_MODEL_PREP", DEFAULT_GROQ_MODEL, project_env, global_env),
+        code: env_or("BLOODBATH_GROQ_JEV_MODEL_CODE", DEFAULT_GROQ_FAST_MODEL, project_env, global_env),
+        code_hard: env_or("BLOODBATH_GROQ_JEV_MODEL_CODE_HARD", DEFAULT_GROQ_MODEL, project_env, global_env),
+        quick: env_or("BLOODBATH_GROQ_JEV_MODEL_QUICK", DEFAULT_GROQ_FAST_MODEL, project_env, global_env),
+    }
+    let groq_rate_limit_fallback_model = env_or("GROQ_RATE_LIMIT_FALLBACK_MODEL", DEFAULT_GROQ_RATE_LIMIT_FALLBACK_MODEL, project_env, global_env)
+    let groq_compound_model = env_or("GROQ_COMPOUND_MODEL", DEFAULT_GROQ_COMPOUND_MODEL, project_env, global_env)
+    let groq_compound_mini_model = env_or("GROQ_COMPOUND_MINI_MODEL", DEFAULT_GROQ_COMPOUND_MINI_MODEL, project_env, global_env)
+    let compound_enabled = match lookup_env("BLOODBATH_ENABLE_COMPOUND", project_env, global_env) {
+        .Some(s) => parse_bool_env(s),
+        .None => false,
+    }
+
+    let lm_studio_base_url = normalize_base_url(env_or("LM_STUDIO_BASE_URL", DEFAULT_LM_STUDIO_BASE_URL, project_env, global_env))
+    let lm_studio_model = lookup_env("LM_STUDIO_MODEL", project_env, global_env)
+
+    let openrouter_model = env_or("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL, project_env, global_env)
+    let jev_routing = match lookup_env("BLOODBATH_JEV_ROUTING", project_env, global_env) {
+        .Some(s) => parse_bool_env(s),
+        .None => false,
+    }
+    let jev_model_prep = env_or("BLOODBATH_JEV_MODEL_PREP", DEFAULT_JEV_MODEL_PREP, project_env, global_env)
+    let jev_model_code = env_or("BLOODBATH_JEV_MODEL_CODE", DEFAULT_JEV_MODEL_CODE, project_env, global_env)
+    let jev_model_code_hard = env_or("BLOODBATH_JEV_MODEL_CODE_HARD", DEFAULT_JEV_MODEL_CODE_HARD, project_env, global_env)
+    let jev_model_quick = env_or("BLOODBATH_JEV_MODEL_QUICK", DEFAULT_JEV_MODEL_QUICK, project_env, global_env)
+
+    let blood_lsp_enabled = match lookup_env("BLOODBATH_LSP_ENABLED", project_env, global_env) {
+        .Some(s) => parse_bool_env(s),
+        .None => false,
+    }
+    let blood_lsp_command = env_or("BLOODBATH_LSP_COMMAND", DEFAULT_BLOOD_LSP_COMMAND, project_env, global_env)
+    let blood_lsp_root = lookup_env("BLOODBATH_LSP_ROOT", project_env, global_env)
+
+    let context_token_budget = env_u32_or("BLOODBATH_CONTEXT_TOKEN_BUDGET", DEFAULT_CONTEXT_TOKEN_BUDGET, project_env, global_env)
+    let retry_context_token_budget = env_u32_or("BLOODBATH_RETRY_CONTEXT_TOKEN_BUDGET", DEFAULT_RETRY_CONTEXT_TOKEN_BUDGET, project_env, global_env)
+    let max_completion_tokens = env_u32_or("BLOODBATH_MAX_COMPLETION_TOKENS", DEFAULT_MAX_COMPLETION_TOKENS, project_env, global_env)
+    let groq_tpm_limit = env_u32_or("BLOODBATH_GROQ_TPM_LIMIT", 240_000u32, project_env, global_env)
+    let max_tool_rounds = env_u32_or("BLOODBATH_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS, project_env, global_env)
+
+    let temperature: f64 = match lookup_env("BLOODBATH_TEMPERATURE", project_env, global_env) {
+        .Some(raw) => {
+            let t = try { std.num.parse_f64(raw.trim())? } catch { std.Malformed { .. } => DEFAULT_TEMPERATURE }
+            if t >= 0.0 && t <= 2.0 { t } else { DEFAULT_TEMPERATURE }
+        }
+        .None => DEFAULT_TEMPERATURE,
+    }
+
+    let reasoning_effort: Option<str> = match lookup_env("BLOODBATH_REASONING_EFFORT", project_env, global_env) {
+        .Some(raw) => {
+            let low = std.text.ascii_lower_str(raw.trim())
+            if low == "low" || low == "medium" || low == "high" || low == "none" || low == "default" {
+                .Some(low)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+
+    let groq_service_tier: str = match lookup_env("BLOODBATH_GROQ_SERVICE_TIER", project_env, global_env) {
+        .Some(raw) => {
+            let low = std.text.ascii_lower_str(raw.trim())
+            if low == "auto" || low == "on_demand" || low == "flex" || low == "performance" {
+                low
+            } else {
+                DEFAULT_GROQ_SERVICE_TIER
+            }
+        }
+        .None => DEFAULT_GROQ_SERVICE_TIER,
+    }
+
+    let preload_reads = match lookup_env("BLOODBATH_PRELOAD_READS", project_env, global_env) {
+        .Some(s) => parse_bool_env(s),
+        .None => true,
+    }
+    let metrics_file = lookup_env("BLOODBATH_METRICS_FILE", project_env, global_env)
+
+    Config {
+        llm_provider,
+        groq_api_key,
+        groq_model,
+        groq_jev_routing,
+        groq_jev_models,
+        groq_rate_limit_fallback_model,
+        groq_compound_model,
+        groq_compound_mini_model,
+        compound_enabled,
+        lm_studio_base_url,
+        lm_studio_api_key,
+        lm_studio_model,
+        openrouter_api_key,
+        openrouter_model,
+        jev_routing,
+        jev_model_prep,
+        jev_model_code,
+        jev_model_code_hard,
+        jev_model_quick,
+        env_file_path,
+        global_env_file_path,
+        data_dir: data_dir.clone(),
+        messages_dir,
+        progress_dir,
+        cache_dir,
+        evidence_dir,
+        serpapi_key,
+        blood_lsp_enabled,
+        blood_lsp_command,
+        blood_lsp_root,
+        context_token_budget,
+        retry_context_token_budget,
+        max_completion_tokens,
+        temperature,
+        reasoning_effort,
+        groq_service_tier,
+        groq_tpm_limit,
+        max_tool_rounds,
+        preload_reads,
+        metrics_file,
+        env_overrides: Map.new(),
+    }
+}
+
+pub fn Config.request_tuning(c: Config) -> bloodbath.client.RequestTuning {
+    bloodbath.client.RequestTuning {
+        max_completion_tokens: c.max_completion_tokens,
+        temperature: c.temperature,
+        reasoning_effort: c.reasoning_effort.clone(),
+        service_tier: .Some(c.groq_service_tier.clone()),
+    }
+}
+
+/// Resolves `(api_key, base_url, model)` for the active provider.
+pub fn Config.effective_chat_params(c: Config) -> Option<(str, str, str)> {
+    match c.llm_provider {
+        .Groq => {
+            let .Some(key) = c.groq_api_key else { return .None }
+            if key.trim().is_empty() { return .None }
+            .Some((key.trim(), GROQ_BASE_URL, c.groq_model.clone()))
+        }
+        .LmStudio => {
+            let .Some(model) = c.lm_studio_model else { return .None }
+            if model.trim().is_empty() { return .None }
+            let key = match c.lm_studio_api_key {
+                .Some(k) if !k.trim().is_empty() => k.trim(),
+                _ => DEFAULT_LM_STUDIO_API_KEY,
+            }
+            .Some((key, c.lm_studio_base_url.clone(), model.trim()))
+        }
+        .OpenRouter => {
+            let .Some(key) = c.openrouter_api_key else { return .None }
+            if key.trim().is_empty() || c.openrouter_model.trim().is_empty() { return .None }
+            .Some((key.trim(), OPENROUTER_BASE_URL, c.openrouter_model.trim()))
+        }
+    }
+}
+
+pub fn Config.override_active_model(mut c: Config, model: str) {
+    match c.llm_provider {
+        .Groq => c.groq_model = model.clone(),
+        .LmStudio => c.lm_studio_model = .Some(model.clone()),
+        .OpenRouter => c.openrouter_model = model.clone(),
+    }
+}
+
+pub fn Config.active_model_id(c: Config) -> str {
+    match c.llm_provider {
+        .Groq => c.groq_model.clone(),
+        .LmStudio => match c.lm_studio_model {
+            .Some(m) => m.clone(),
+            .None => "(not set)",
+        }
+        .OpenRouter => c.openrouter_model.clone(),
+    }
+}
+
+pub fn Config.jev_enabled(c: Config) -> bool {
+    match c.llm_provider {
+        .Groq => c.groq_jev_routing,
+        .OpenRouter => c.jev_routing,
+        .LmStudio => false,
+    }
+}
+
+pub fn Config.jev_tier_models(c: Config) -> bloodbath.client.TierModels {
+    bloodbath.client.TierModels {
+        prep: c.jev_model_prep.clone(),
+        code: c.jev_model_code.clone(),
+        code_hard: c.jev_model_code_hard.clone(),
+        quick: c.jev_model_quick.clone(),
+    }
+}
+
+pub fn Config.active_jev_tiers(c: Config) -> Option<bloodbath.client.TierModels> {
+    if !c.jev_enabled() {
+        return .None
+    }
+    match c.llm_provider {
+        .Groq => .Some(c.groq_jev_models.clone()),
+        .OpenRouter => .Some(c.jev_tier_models()),
+        .LmStudio => .None,
+    }
+}
+
+pub fn Config.persist_env_key(mut c: Config, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    merge_env_file(c.global_env_file_path, key, value)?
+    merge_env_file(c.env_file_path, key, value)?
+    c.env_overrides.insert(key.clone(), value.clone())
+}
+
+pub fn Config.set_llm_provider(mut c: Config, provider: LlmProvider) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = provider.as_env_value()
+    c.persist_env_key("BLOODBATH_LLM_PROVIDER", v)?
+    c.llm_provider = provider
+}
+
+pub fn Config.set_groq_api_key(mut c: Config, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.persist_env_key("GROQ_API_KEY", key)?
+    c.groq_api_key = .Some(key.clone())
+    c.set_llm_provider(.Groq)?
+}
+
+pub fn Config.set_groq_model(mut c: Config, model: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        fail bloodbath.client.app_err("GROQ_MODEL was empty.")
+    }
+    c.persist_env_key("GROQ_MODEL", trimmed)?
+    c.groq_model = trimmed
+}
+
+pub fn Config.set_groq_jev_routing(mut c: Config, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let val = if enabled { "on" } else { "off" }
+    c.persist_env_key("BLOODBATH_GROQ_JEV_ROUTING", val)?
+    c.groq_jev_routing = enabled
+}
+
+pub fn Config.set_groq_jev_models(mut c: Config, models: bloodbath.client.TierModels) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    if models.prep.trim().is_empty() || models.code.trim().is_empty() || models.code_hard.trim().is_empty() || models.quick.trim().is_empty() {
+        fail bloodbath.client.app_err("Groq Jev tier model IDs must not be empty.")
+    }
+    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_PREP", models.prep.trim())?
+    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_CODE", models.code.trim())?
+    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_CODE_HARD", models.code_hard.trim())?
+    c.persist_env_key("BLOODBATH_GROQ_JEV_MODEL_QUICK", models.quick.trim())?
+    c.groq_jev_models = bloodbath.client.TierModels {
+        prep: models.prep.trim(),
+        code: models.code.trim(),
+        code_hard: models.code_hard.trim(),
+        quick: models.quick.trim(),
+    }
+}
+
+pub fn Config.set_openrouter_api_key(mut c: Config, key: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let trimmed = key.trim()
+    if trimmed.is_empty() {
+        fail bloodbath.client.app_err("OpenRouter API key was empty.")
+    }
+    c.persist_env_key("OPENROUTER_API_KEY", trimmed)?
+    c.openrouter_api_key = .Some(trimmed)
+}
+
+pub fn Config.set_openrouter_model(mut c: Config, model: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let trimmed = model.trim()
+    if trimmed.is_empty() {
+        fail bloodbath.client.app_err("OpenRouter model id was empty.")
+    }
+    c.persist_env_key("OPENROUTER_MODEL", trimmed)?
+    c.openrouter_model = trimmed
+}
+
+pub fn Config.set_jev_routing(mut c: Config, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let val = if enabled { "on" } else { "off" }
+    c.persist_env_key("BLOODBATH_JEV_ROUTING", val)?
+    c.jev_routing = enabled
+}
+
+pub fn Config.set_jev_models(mut c: Config, models: bloodbath.client.TierModels) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    if models.prep.trim().is_empty() || models.code.trim().is_empty() || models.code_hard.trim().is_empty() || models.quick.trim().is_empty() {
+        fail bloodbath.client.app_err("Jev tier model IDs must not be empty.")
+    }
+    c.persist_env_key("BLOODBATH_JEV_MODEL_PREP", models.prep.trim())?
+    c.persist_env_key("BLOODBATH_JEV_MODEL_CODE", models.code.trim())?
+    c.persist_env_key("BLOODBATH_JEV_MODEL_CODE_HARD", models.code_hard.trim())?
+    c.persist_env_key("BLOODBATH_JEV_MODEL_QUICK", models.quick.trim())?
+    c.jev_model_prep = models.prep.trim()
+    c.jev_model_code = models.code.trim()
+    c.jev_model_code_hard = models.code_hard.trim()
+    c.jev_model_quick = models.quick.trim()
+}
+
+pub fn Config.apply_lm_studio_profile(
+    mut c: Config,
+    base_url: str,
+    api_key: str,
+    model: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let base = normalize_base_url(base_url)
+    if base.is_empty() {
+        fail bloodbath.client.app_err("LM Studio base URL was empty.")
+    }
+    let model_trim = model.trim()
+    if model_trim.is_empty() {
+        fail bloodbath.client.app_err("LM Studio model id was empty.")
+    }
+    let key = if api_key.trim().is_empty() { DEFAULT_LM_STUDIO_API_KEY } else { api_key.trim() }
+    c.persist_env_key("LM_STUDIO_BASE_URL", base)?
+    c.persist_env_key("LM_STUDIO_API_KEY", key)?
+    c.persist_env_key("LM_STUDIO_MODEL", model_trim)?
+    c.lm_studio_base_url = base
+    c.lm_studio_api_key = .Some(key)
+    c.lm_studio_model = .Some(model_trim)
+    c.set_llm_provider(.LmStudio)?
+}
+
+pub fn Config.set_serpapi_key(mut c: Config, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.persist_env_key("SERPAPI_KEY", key.trim())?
+    c.serpapi_key = if key.trim().is_empty() { .None } else { .Some(key.trim()) }
+}
+
+pub fn Config.set_blood_lsp_enabled(mut c: Config, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let val = if enabled { "true" } else { "false" }
+    c.persist_env_key("BLOODBATH_LSP_ENABLED", val)?
+    c.blood_lsp_enabled = enabled
+}
+
+pub fn Config.set_blood_lsp_command(mut c: Config, command: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let trimmed = command.trim()
+    if trimmed.is_empty() {
+        fail bloodbath.client.app_err("Blood LSP command was empty.")
+    }
+    c.persist_env_key("BLOODBATH_LSP_COMMAND", trimmed)?
+    c.blood_lsp_command = trimmed
+}
+
+pub fn Config.set_blood_lsp_root(mut c: Config, root: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let val = match root {
+        .Some(r) => r.trim(),
+        .None => "",
+    }
+    c.persist_env_key("BLOODBATH_LSP_ROOT", val)?
+    c.blood_lsp_root = if val.is_empty() { .None } else { .Some(val) }
+}
+
+pub fn Config.set_reasoning_effort(mut c: Config, effort: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, bloodbath.client.AppError } {
+    let normalized: Option<str> = match effort {
+        .Some(s) => {
+            let low = std.text.ascii_lower_str(s.trim())
+            if low.is_empty() || low == "default" { .None } else { .Some(low) }
+        }
+        .None => .None,
+    }
+    match normalized {
+        .None => {
+            c.persist_env_key("BLOODBATH_REASONING_EFFORT", "")?
+            c.reasoning_effort = .None
+        }
+        .Some(v) if v == "low" || v == "medium" || v == "high" => {
+            c.persist_env_key("BLOODBATH_REASONING_EFFORT", v)?
+            c.reasoning_effort = .Some(v)
+        }
+        .Some(v) => {
+            fail bloodbath.client.app_err("Invalid thinking level '${v}'. Use low, medium, high, or default.")
+        }
+    }
+}
+
+pub fn model_supports_thinking_levels(model: str) -> bool {
+    let m = std.text.ascii_lower_str(model)
+    if m.contains("gpt-oss") || m == "qwen/qwen3.8-27b" || m == "meta-models/muse-spark-open" {
+        return true
+    }
+    if m.contains("qwen3") || m.contains("compound") {
+        return false
+    }
+    let needles: [str; 13] = [
+        "o1", "o3", "o4", "deepseek-r1", "deepseek-r", "qwq", "gemini-2.5",
+        "claude-3-7", "claude-sonnet-4", "claude-opus-4", "grok-3", "reasoning", "thinking",
+    ]
+    for needle in needles {
+        if m.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn effective_reasoning_effort(model: str, configured: Option<str>) -> Option<str> {
+    let m = std.text.ascii_lower_str(model)
+    if configured.is_none() && m.contains("gpt-oss") {
+        return .Some("low")
+    }
+    let .Some(raw) = configured else { return .None }
+    let effort = std.text.ascii_lower_str(raw.trim())
+    if effort.is_empty() {
+        return .None
+    }
+    if m.contains("qwen3") {
+        if effort == "none" || effort == "default" {
+            return .Some(effort)
+        }
+        if (effort == "low" || effort == "medium" || effort == "high") && m == "qwen/qwen3.8-27b" {
+            return .Some(effort)
+        }
+        return .None
+    }
+    if (effort == "low" || effort == "medium" || effort == "high") && model_supports_thinking_levels(model) {
+        return .Some(effort)
+    }
+    .None
+}
+
+pub fn format_thinking_indicator(model: str, configured: Option<str>) -> str {
+    let cfg: Option<str> = match configured {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() || t == "default" { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    match effective_reasoning_effort(model, cfg.clone()) {
+        .Some(active) => "think ${active}",
+        .None => match cfg {
+            .Some(c) => "think ${c} (n/a)",
+            .None => "think default",
+        },
+    }
+}

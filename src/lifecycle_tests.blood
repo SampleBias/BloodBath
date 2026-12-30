@@ -1,0 +1,140 @@
+namespace bloodbath
+
+test "parse_review and assess_review enforce 100-pt rubric, category caps, and blocker rules" {
+    let raw = "VERDICT: ACCEPT\nFINDING: medium | correctness | src/a.blood:12 | Missing empty check\nFINDING: low | style | src/a.blood:20 | Clarify variable name\nSUMMARY: Solid Blood implementation.\n"
+    let parsed = parse_review(raw)
+    assert parsed.declared_verdict == .Some(.Accept)
+    assert parsed.findings.len() == 2u64
+    let qc = assess_review(parsed, true)
+    assert qc.score == 95i32
+    assert qc.verdict == .Accept
+
+    // Even a single High finding rejects even if score >= 90.
+    let raw_high = "VERDICT: ACCEPT\nFINDING: high | safety | src/a.blood:4 | Swallowed IoError\nSUMMARY: Needs fix.\n"
+    let qc_high = assess_review(parse_review(raw_high), true)
+    assert qc_high.score == 90i32
+    assert qc_high.verdict == .Reject
+
+    // Style deductions cap at 10 even with many medium/low findings.
+    let many_style = "VERDICT: ACCEPT\nFINDING: medium | style | a:1 | s1\nFINDING: medium | style | a:2 | s2\nFINDING: medium | style | a:3 | s3\nFINDING: medium | style | a:4 | s4\nSUMMARY: Style only.\n"
+    let qc_cap = assess_review(parse_review(many_style), true)
+    assert qc_cap.score == 90i32
+    assert qc_cap.verdict == .Accept
+
+    // Blocked propagates cleanly.
+    let qc_blk = assess_review(parse_review("VERDICT: BLOCKED\nSUMMARY: Missing compiler"), true)
+    assert qc_blk.verdict == .Blocked
+}
+
+test "all-red Markdown renderer emits zero non-red ANSI sequences" {
+    provide { std.sys.Env.Test } {
+        let md = bloodbath.ui.MarkdownStream.new()
+        let lines: Vec<str> = [
+            "# Heading One",
+            "## Heading Two",
+            "Normal text with **bold** and `inline_code`.",
+            "> Blockquote line",
+            "```blood",
+            "pub fn main() -> u8 { 0u8 }",
+            "```",
+        ]
+        for line in lines {
+            let rendered = md.render_line(line)
+            // Every escape color must come from the all-red 24-bit RGB palette (`38;2;<R>;<G>;<B>` where R > 100 and G/B <= 80).
+            assert !rendered.contains("38;2;0;")
+            assert !rendered.contains("\x1b[32m")
+            assert !rendered.contains("\x1b[34m")
+            assert !rendered.contains("\x1b[36m")
+            assert !rendered.contains("\x1b[33m")
+            assert !rendered.contains("\x1b[35m")
+            assert !bloodbath.ui.strip_ansi(rendered).is_empty()
+        }
+    }
+}
+
+test "RunReport serializes schema=1 JSON with gates and QC decision" {
+    let report = RunReport {
+        task: "Fix parser",
+        role: .Implementer,
+        ut: true,
+        model: "openai/gpt-oss-120b",
+        provider: "groq",
+        status: "accepted",
+        exit_code: EXIT_OK,
+        rounds: 3u32,
+        prompt_tokens: 400u32,
+        completion_tokens: 120u32,
+        cached_tokens: 100u32,
+        elapsed_ms: 900u64,
+        response: "Done",
+        gates: .Some(GatesReport {
+            outcomes: [GateOutcome { name: "check", command: "blood --json check", passed: true, exit_code: 0i32, elapsed_ms: 120u64, summary: "ok" }],
+            all_passed: true,
+        }),
+        qc: .Some(QcAssessment {
+            verdict: .Accept,
+            score: 100i32,
+            findings: [],
+            summary: "Clean.",
+            reason: "Accepted",
+        }),
+    }
+    let encoded = report.to_json().encode()
+    assert encoded.contains("\"schema\":1")
+    assert encoded.contains("\"verdict\":\"ACCEPT\"")
+    assert encoded.contains("\"all_passed\":true")
+}
+
+test "end-to-end stubbed run_turn executes read_file tool call and returns final answer" {
+    let sse_round1: str = ""
+    sse_round1.push("data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"src/app.blood\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20,\"total_tokens\":100}}\n\n")
+    sse_round1.push("data: [DONE]\n\n")
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Prefix { prefix: "/openai/v1/chat/completions" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(sse_round1) },
+            },
+        ],
+    }
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        std.sys.FsSys,
+        std.sys.SystemProcess,
+        std.sys.Stdio.Capture,
+        http.Client.Stub(move stub_cfg),
+    } {
+        std.sys.Fs.make_dir_all("/demo/src")?
+        std.sys.write_text("/demo/package.blood", "package demo\n")?
+        std.sys.write_text("/demo/src/app.blood", "namespace demo\npub fn answer() -> u32 { 42u32 }\n")?
+
+        let cfg = Config.load_in("/home/demo/.bloodbath", true)?
+        cfg.groq_api_key = .Some("stub-key")
+        cfg.llm_provider = .Groq
+        cfg.max_tool_rounds = 1u32
+        cfg.preload_reads = false
+
+        let ctx = bloodbath.project.ProjectContext.from_root("/demo")
+        let conv = Conversation.new("system")
+        let exec = bloodbath.tools.ToolExecutor.new(ctx, cfg.clone(), .Implementer, .None)
+        let arch = bloodbath.ui.ReasoningArchive.new()
+        let metrics = MetricsRecorder.new(.None, "t-1")
+
+        let out = run_turn(mut cfg, mut conv, mut exec, mut arch, metrics, "Read src/app.blood", false, true)
+        assert out.error.is_none()
+        assert out.rounds == 1u32
+        // Tool result from read_file must be recorded in conversation history!
+        let saw_tool_body: bool = false
+        for m in conv.messages {
+            if m.role == "tool" && m.content is .Some(body) && body.contains("answer() -> u32") {
+                saw_tool_body = true
+            }
+        }
+        assert saw_tool_body
+    }
+}

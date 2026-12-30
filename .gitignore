@@ -1,0 +1,6 @@
+.env
+.bloodbath/
+/bloodbath
+/target/
+*.tmp
+.DS_Store

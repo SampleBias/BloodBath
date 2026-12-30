@@ -1,0 +1,133 @@
+/// Central tool dispatcher enforcing AgentRole restrictions across all 22 tools.
+namespace bloodbath.tools
+
+pub struct ToolExecutor {
+    pub ctx: bloodbath.project.ProjectContext,
+    pub cfg: bloodbath.Config,
+    pub role: bloodbath.AgentRole,
+    pub cache: ReadFileCache,
+    pub store: OutputStore,
+    pub memory: Option<bloodbath.MemoryStore>,
+}
+
+pub fn ToolExecutor.new(
+    ctx: bloodbath.project.ProjectContext,
+    cfg: bloodbath.Config,
+    role: bloodbath.AgentRole,
+    memory: Option<bloodbath.MemoryStore>,
+) -> ToolExecutor {
+    let ev = cfg.evidence_dir.clone()
+    ToolExecutor {
+        ctx: ctx.clone(),
+        cfg: cfg.clone(),
+        role,
+        cache: ReadFileCache.new(),
+        store: OutputStore.new(ev),
+        memory: memory.clone(),
+    }
+}
+
+/// Dispatch one tool call, enforcing `AgentRole.check_call` first.
+pub fn ToolExecutor.execute(
+    mut ex: ToolExecutor,
+    name: str,
+    raw_arguments: str,
+    on_independent_review: |str, str| -> str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    if ex.role.check_call(name, raw_arguments) is .Some(denied) {
+        return "Permission denied: ${denied}"
+    }
+    let trimmed = raw_arguments.trim()
+    let json_text = if trimmed.is_empty() { "{}" } else { trimmed }
+    let args = try { std.json.Value.parse(json_text)? } catch {
+        std.json.Bad { .. } => return "Error: tool `${name}` arguments must be valid JSON."
+    }
+
+    if name == "read_file" {
+        return exec_read_file(ex.ctx, mut ex.cache, mut ex.store, args)
+    }
+    if name == "read_multiple_files" {
+        return exec_read_multiple_files(ex.ctx, mut ex.cache, mut ex.store, args)
+    }
+    if name == "create_file" {
+        return exec_create_file(ex.ctx, mut ex.cache, args)
+    }
+    if name == "create_multiple_files" {
+        return exec_create_multiple_files(ex.ctx, mut ex.cache, args)
+    }
+    if name == "edit_file" {
+        return exec_edit_file(ex.ctx, mut ex.cache, args)
+    }
+    if name == "execute_bash_command" {
+        return exec_bash_command(ex.ctx, mut ex.store, args)
+    }
+    if name == "run_blood" {
+        return exec_run_blood(ex.ctx, mut ex.store, args)
+    }
+    if name == "explain_blood_diagnostic" {
+        return exec_explain_blood_diagnostic(ex.ctx, args)
+    }
+    if name == "blood_metadata" {
+        return exec_blood_metadata(ex.ctx, args)
+    }
+    if name == "blood_project_snapshot" {
+        return exec_blood_project_snapshot(ex.ctx, mut ex.store, args)
+    }
+    if name == "blood_lsp_query" {
+        return exec_blood_lsp_query(ex.ctx, ex.cfg, mut ex.store, args)
+    }
+    if name == "read_project_index" {
+        return try { bloodbath.project.read_index(ex.ctx, true)? } catch {
+            std.sys.IoError { .. } => "Error reading project index.",
+            std.Malformed { .. } => "Error: project index is not valid UTF-8.",
+        }
+    }
+    if name == "generate_project_index" {
+        let force = bloodbath.client.json_field_bool(args, "force") ?? false
+        let include = bloodbath.client.json_field_bool(args, "include_contents") ?? false
+        return try { bloodbath.project.generate_index(ex.ctx, force, include)? } catch {
+            std.sys.IoError { .. } => "Error writing project index.",
+            std.Malformed { .. } => "Error reading existing index.",
+            bloodbath.client.AppError { msg } => msg,
+        }
+    }
+    if name == "list_memory" {
+        return match ex.memory {
+            .Some(m) => exec_list_memory(m),
+            .None => "Project memory is unavailable in this session.",
+        }
+    }
+    if name == "read_memory" {
+        return match ex.memory {
+            .Some(m) => exec_read_memory(m, args),
+            .None => "Project memory is unavailable in this session.",
+        }
+    }
+    if name == "search_memory" {
+        return match ex.memory {
+            .Some(m) => exec_search_memory(m, args),
+            .None => "Project memory is unavailable in this session.",
+        }
+    }
+    if name == "enhanced_grep" {
+        return exec_enhanced_grep(ex.ctx, mut ex.store, args)
+    }
+    if name == "google_search" {
+        return exec_google_search(ex.cfg, args)
+    }
+    if name == "create_project_structure" {
+        return exec_create_project_structure(ex.ctx, mut ex.cache, args)
+    }
+    if name == "get_current_todo_items" {
+        return exec_get_todo_items(ex.ctx, args)
+    }
+    if name == "mark_todo_complete" {
+        return exec_mark_todo_complete(ex.ctx, mut ex.cache, args)
+    }
+    if name == "run_independent_review" {
+        let task = bloodbath.client.json_field_str(args, "task") ?? "Review current changes"
+        let focus = bloodbath.client.json_field_str(args, "focus") ?? ""
+        return on_independent_review(task, focus)
+    }
+    "Unknown tool `${name}`."
+}

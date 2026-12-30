@@ -1,0 +1,31 @@
+namespace bloodbath.ui
+
+test "banner contains dripping letters and tagline" {
+    assert BANNER.contains(",---.")
+    assert BANNER.contains("_______")
+    assert TAGLINE == "A coding harness bathed in Blood"
+    assert banner_width() >= 70u64
+}
+
+test "context ring and token formatting" {
+    assert format_tokens_short(500u64) == "500"
+    assert format_tokens_short(1_300u64) == "1.3k"
+    assert format_tokens_short(36_000u64) == "36.0k"
+    assert format_tokens_short(1_500_000u64) == "1.5M"
+    let ring = format_context_ring(18_000u64, 36_000u64)
+    assert ring.contains("●●●●○○○○")
+    assert ring.contains("50.0%")
+    assert ring.contains("~18.0k / 36.0k tok")
+}
+
+test "red palette paints with ANSI red and respects NO_COLOR" {
+    provide { std.sys.Env.Test } {
+        let styled = red_bright("Blood Bath")
+        assert styled.starts_with(ESC_RED_BRIGHT)
+        assert styled.ends_with(ESC_RESET)
+        assert strip_ansi(styled) == "Blood Bath"
+
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert red_bright("Blood Bath") == "Blood Bath"
+    }
+}

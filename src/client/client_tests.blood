@@ -1,0 +1,131 @@
+namespace bloodbath.client
+
+priv fn str_to_u8_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "rate-limit duration parser handles mixed units" {
+    assert parse_reset_duration_secs("12") == .Some(12u64)
+    assert parse_reset_duration_secs("1m30s") == .Some(90u64)
+    assert parse_reset_duration_secs("450ms") == .Some(1u64)
+    assert parse_reset_duration_secs("2.5s") == .Some(3u64)
+    assert parse_reset_duration_secs("").is_none()
+}
+
+test "streaming client decodes SSE content, reasoning, tool calls, and x_groq usage" {
+    let sse_body: str = ""
+    sse_body.push("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"checking\",\"content\":\"Hello \"}}]}\n\n")
+    sse_body.push("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Blood!\",\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\"}}]}}]}\n\n")
+    sse_body.push("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"src/main.blood\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"x_groq\":{\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":50}}}}\n\n")
+    sse_body.push("data: [DONE]\n\n")
+
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("x-ratelimit-remaining-tokens", "98000")?
+    hdrs.set("x-ratelimit-reset-tokens", "1m5s")?
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Prefix { prefix: "/openai/v1/chat/completions" },
+                reply: .Ok { status: 200u16, headers: hdrs, body: str_to_u8_vec(sse_body) },
+            },
+        ],
+        chunk_size: 64u64,
+    }
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let client = LlmClient.new("test-key", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", RequestTuning {})
+        let chunks_seen: u64 = 0u64
+        let res = client.send_chat_stream(
+            [Message { role: "user", content: .Some("hi") }],
+            .None,
+            { _c => chunks_seen += 1u64 },
+        )?
+        assert chunks_seen == 3u64
+        assert res.content == "Hello Blood!"
+        assert res.reasoning == "checking"
+        assert res.finish_reason == .Some("tool_calls")
+        assert res.tool_calls.len() == 1u64
+        assert res.tool_calls[0u64].function.name == "read_file"
+        assert res.tool_calls[0u64].function.arguments == "{\"file_path\":\"src/main.blood\"}"
+        assert res.usage is .Some(u) && u.billable_tokens() == 100u32 && u.cached_tokens() == 50u32
+        assert res.rate_limits.remaining_tokens == .Some(98_000u32)
+        assert res.rate_limits.reset_tokens_secs == .Some(65u64)
+    }
+}
+
+test "streaming client classifies 429 rate limits and 413 context overflow" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/chat/completions" },
+                reply: .Ok {
+                    status: 429u16,
+                    body: str_to_u8_vec("{\"error\":{\"message\":\"Rate limit reached for tokens per minute\"}}"),
+                },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let client = LlmClient.new("k", "https://api.example.com/v1", "m/1", RequestTuning {})
+        let is_rl: bool = try {
+            let _ = client.send_chat_stream([Message { role: "user", content: .Some("x") }], .None, { _c => () })?
+            false
+        } catch {
+            LlmError.RateLimited { .. } => true,
+            LlmError.ContextLengthExceeded { .. }
+            | LlmError.InvalidRequest { .. }
+            | LlmError.AuthFailed { .. }
+            | LlmError.ServerError { .. }
+            | LlmError.Transport { .. }
+            | LlmError.MalformedStream { .. } => false,
+        }
+        assert is_rl
+    }
+}
+
+test "catalog parses OpenRouter models and caches to MemFs" {
+    let payload = "{\"data\":[{\"id\":\"openai/gpt-4o-mini\",\"context_length\":128000,\"top_provider\":{\"max_completion_tokens\":16384},\"pricing\":{\"prompt\":\"0.00000015\",\"completion\":\"0.0000006\"}}]}"
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/v1/models" },
+                reply: .Ok { status: 200u16, body: str_to_u8_vec(payload) },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move stub_cfg), std.sys.MemFs(), std.sys.Clock.Live } {
+        let models = fetch_provider_catalog("https://openrouter.ai/api/v1", "or-key", "/cache", "openrouter.json", true, false)?
+        assert models.len() == 1u64
+        assert find_model(models, "~openai/gpt-4o-mini") is .Some(m) && m.context_window == 128_000u32
+        assert std.sys.Fs.exists("/cache/openrouter.json")?
+    }
+}
+
+test "jev router uses direct fast-path, remote decision, and local fallback" {
+    let same = TierModels { prep: "m/same", code: "m/same", code_hard: "m/same", quick: "m/same" }
+    let mixed = TierModels { prep: "m/prep", code: "m/code", code_hard: "m/hard", quick: "m/quick" }
+    let remote_reply = "{\"choices\":[{\"message\":{\"content\":\"{\\\"tier\\\":\\\"code-hard\\\",\\\"confidence\\\":0.91}\"}}]}"
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/v1/chat/completions" },
+                reply: .Ok { status: 200u16, body: str_to_u8_vec(remote_reply) },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let d = select_route("anything", same, "m/pin", .None)
+        assert d.label == "direct" && d.model == "m/same"
+
+        let r = select_route("Fix ownership bug in effect handler", mixed, "m/pin", .Some("or-key"))
+        assert r.label == "code-hard" && r.model == "m/hard"
+
+        let l = select_route("Fix ownership bug in effect handler", mixed, "m/pin", .None)
+        assert l.label == "code-hard" && l.model == "m/hard"
+    }
+}

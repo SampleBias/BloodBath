@@ -1,0 +1,178 @@
+/// Agent roles and strict read-only tool / Blood CLI enforcement for the verifier.
+namespace bloodbath
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentRole {
+    Implementer,
+    Verifier,
+}
+
+pub fn AgentRole.parse(value: str) -> Option<AgentRole> {
+    let low = std.text.ascii_lower_str(value.trim())
+    if low == "implementer" {
+        .Some(.Implementer)
+    } else if low == "verifier" {
+        .Some(.Verifier)
+    } else {
+        .None
+    }
+}
+
+pub fn AgentRole.as_str(role: AgentRole) -> str {
+    match role {
+        .Implementer => "implementer",
+        .Verifier => "verifier",
+    }
+}
+
+pub fn is_verifier_tool(name: str) -> bool {
+    name == "read_project_index"
+        || name == "read_file"
+        || name == "read_multiple_files"
+        || name == "enhanced_grep"
+        || name == "run_blood"
+        || name == "blood_metadata"
+        || name == "blood_project_snapshot"
+}
+
+/// Reject a tool call this role may not make. Enforced even for unadvertised calls.
+pub fn AgentRole.check_call(role: AgentRole, name: str, arguments: str) -> Option<str> {
+    if role is .Implementer {
+        return .None
+    }
+    if !is_verifier_tool(name) {
+        return .Some("tool `${name}` is not available to the ${role.as_str()} role")
+    }
+    if name == "run_blood" {
+        return check_read_only_blood(arguments)
+    }
+    .None
+}
+
+priv fn str_in(needle: str, list: [str]) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_once_char(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..s.len()].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn args_allowed(args: Vec<str>, flags: [str], valued: [str], words: bool) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        let (name, inline): (str, Option<str>) = match split_once_char(arg, '=') {
+            .Some((k, v)) if k.starts_with("-") => (k, .Some(v)),
+            _ => (arg.clone(), .None),
+        }
+        if str_in(name, valued) {
+            let val_ok: bool = match inline {
+                .Some(v) => !v.is_empty() && !v.starts_with("-"),
+                .None => {
+                    i += 1u64
+                    if i >= args.len() {
+                        false
+                    } else {
+                        let next = args[i]
+                        !next.is_empty() && !next.starts_with("-")
+                    }
+                }
+            }
+            if !val_ok {
+                return false
+            }
+        } else if str_in(name, flags) {
+            if inline.is_some() {
+                return false
+            }
+        } else if words && !arg.starts_with("-") {
+            // plain positional filter / target
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Allow only non-rewriting `blood` invocations for the verifier role:
+/// check, test (without --update), build (without -o/--emit-header), lint (without --fix),
+/// map, show, and guide.
+pub fn check_read_only_blood(arguments: str) -> Option<str> {
+    let parsed = try { std.json.Value.parse(arguments)? } catch {
+        std.json.Bad { .. } => return .Some("run_blood arguments must be valid JSON")
+    }
+    let sub = (bloodbath.client.json_field_str(parsed, "subcommand") ?? "").trim()
+    let extra: Vec<str> = []
+    if parsed.get_view("extra_args") is .Some(ev) {
+        let arr = ev.to_owned()
+        if arr.is_null() {
+            // omitted
+        } else if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    match iv.to_owned().as_str() {
+                        .Some(value) => extra.push(move value),
+                        .None => return .Some("run_blood: extra_args entries must be strings"),
+                    }
+                }
+            }
+        } else {
+            return .Some("run_blood: extra_args must be an array of strings")
+        }
+    }
+    let allowed_check_flags: [str; 4] = ["--offline", "--frozen", "--all-errors", "--read-only-store"]
+    let allowed_test_flags: [str; 12] = [
+        "--exact", "-x", "--fail-fast", "--all-reaching", "--list", "--last", "--failed",
+        "--dev", "--release", "--show-output", "--offline", "--frozen",
+    ]
+    let allowed_test_valued: [str; 7] = [
+        "-k", "--tag", "--skip-tag", "--seed", "--trials", "--engine", "--timeout",
+    ]
+    let allowed_lint_flags: [str; 4] = ["--dead", "--dry-run", "--offline", "--frozen"]
+    let allowed_lint_valued: [str; 1] = ["--entry"]
+    let allowed_build_flags: [str; 5] = ["--dev", "--release", "--offline", "--frozen", "--symbols"]
+    let allowed_map_flags: [str; 9] = [
+        "--sig", "--docs", "--deps", "--hotspots", "--smells", "--outline", "--names", "--all", "--offline",
+    ]
+    let allowed_map_valued: [str; 4] = ["--kind", "--in", "--file", "--limit"]
+    let allowed_show_flags: [str; 5] = ["--sig", "--docs", "--callers", "--expanded", "--all"]
+    let allowed_show_valued: [str; 1] = ["--kind"]
+
+    let ok: bool = if sub == "check" {
+        args_allowed(extra, allowed_check_flags, [], true)
+    } else if sub == "test" {
+        args_allowed(extra, allowed_test_flags, allowed_test_valued, true)
+    } else if sub == "lint" {
+        args_allowed(extra, allowed_lint_flags, allowed_lint_valued, true)
+    } else if sub == "build" {
+        args_allowed(extra, allowed_build_flags, [], true)
+    } else if sub == "map" {
+        args_allowed(extra, allowed_map_flags, allowed_map_valued, true)
+    } else if sub == "show" {
+        args_allowed(extra, allowed_show_flags, allowed_show_valued, true)
+    } else if sub == "guide" {
+        args_allowed(extra, [], [], true)
+    } else {
+        false
+    }
+
+    if ok {
+        .None
+    } else {
+        let joined = std.text.join(extra, " ")
+        .Some("the verifier may run blood check, test (without --update), lint (without --fix), build (without -o), map, show, and guide with common options only; `blood ${sub} ${joined}` is not allowed")
+    }
+}

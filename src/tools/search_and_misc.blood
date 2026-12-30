@@ -1,0 +1,377 @@
+/// Remaining tools: enhanced_grep, execute_bash_command, google_search, TODO.md locking, memory, and index.
+namespace bloodbath.tools
+
+priv const MAX_GREP_FILE_BYTES: u64 = 512_000u64
+priv const MAX_GREP_FILES: u64 = 2_000u64
+
+pub fn exec_enhanced_grep(
+    ctx: bloodbath.project.ProjectContext,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(pattern_raw) = bloodbath.client.json_field_str(args, "pattern") else {
+        return "Error: `pattern` is required."
+    }
+    let pattern = pattern_raw.trim()
+    if pattern.is_empty() {
+        return "Error: `pattern` must not be empty."
+    }
+    let path_raw = bloodbath.client.json_field_str(args, "path") ?? "."
+    let target = ctx.resolve_path(path_raw)
+    let include_ext = bloodbath.client.json_field_str(args, "include_ext")
+    let case_insensitive = bloodbath.client.json_field_bool(args, "case_insensitive") ?? false
+    let literal = bloodbath.client.json_field_bool(args, "literal") ?? false
+    let ctx_lines_raw = bloodbath.client.json_field_u64(args, "context_lines") ?? 0u64
+    let ctx_lines = if ctx_lines_raw > 5u64 { 5u64 } else { ctx_lines_raw }
+    let max_results_raw = bloodbath.client.json_field_u64(args, "max_results") ?? 50u64
+    let max_results = if max_results_raw == 0u64 { 50u64 } else if max_results_raw > 200u64 { 200u64 } else { max_results_raw }
+
+    let matcher_opt: Option<regex.Matcher> = if literal {
+        .None
+    } else {
+        let pat_eff = if case_insensitive { "(?i)${pattern}" } else { pattern.clone() }
+        try { .Some(regex.Matcher.compile(pat_eff, regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
+    }
+    let needle_low = std.text.ascii_lower_str(pattern)
+
+    let files: Vec<str> = []
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(st) = st_opt else {
+        return ctx.not_found_message(path_raw, target)
+    }
+    if st.kind is .File {
+        files.push(target.clone())
+    } else if st.kind is .Dir {
+        let _walked: bool = try { collect_grep_files(target, include_ext, mut files)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        return "Error: `${path_raw}` is neither a regular file nor a directory."
+    }
+    files.sort()
+
+    let results: Vec<str> = []
+    let total_matches: u64 = 0u64
+    for file in files {
+        if total_matches >= max_results {
+            break
+        }
+        let fst = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => continue }
+        if fst.len > MAX_GREP_FILE_BYTES {
+            continue
+        }
+        let text = try { std.sys.Fs.read_text(file)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let lines: Vec<str> = []
+        for l in text.lines() {
+            lines.push(l.clone())
+        }
+        let rel = ctx.root_relative(file)
+        for i in 0u64..lines.len() {
+            if total_matches >= max_results {
+                break
+            }
+            let line = lines[i]
+            let matched: bool = match matcher_opt {
+                .Some(re) => regex.is_match(re, line),
+                .None => if case_insensitive {
+                    std.text.ascii_lower_str(line).contains(needle_low)
+                } else {
+                    line.contains(pattern)
+                }
+            }
+            if matched {
+                total_matches += 1u64
+                if ctx_lines == 0u64 {
+                    results.push("${rel}:${i + 1u64}: ${line}")
+                } else {
+                    let lo = if i >= ctx_lines { i - ctx_lines } else { 0u64 }
+                    let hi = if i + ctx_lines + 1u64 < lines.len() { i + ctx_lines + 1u64 } else { lines.len() }
+                    let block: Vec<str> = []
+                    for j in lo..hi {
+                        let sep = if j == i { ":" } else { "-" }
+                        block.push("${rel}${sep}${j + 1u64}${sep} ${lines[j]}")
+                    }
+                    results.push(std.text.join(block, "\n"))
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return "No matches for `${pattern}` under `${ctx.root_relative(target)}` (searched ${files.len()} file(s))."
+    }
+    let header = "Matches (${total_matches}${if total_matches >= max_results { "+" } else { "" }} across ${files.len()} file(s)):\n"
+    store.bound_output("grep", "${header}${std.text.join(results, "\n")}")
+}
+
+priv fn collect_grep_files(dir: str, include_ext: Option<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if out.len() >= MAX_GREP_FILES {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let children = std.sys.Fs.list(dir)?
+    children.sort_by { a, b => a.name.cmp(b.name) }
+    for child in children {
+        if out.len() >= MAX_GREP_FILES {
+            break
+        }
+        if child.name == ".git" || child.name == "target" || child.name == "node_modules" || child.name == ".bloodbath" || child.name == "dist" || child.name == "build" || child.name == ".cache" {
+            continue
+        }
+        let full = std.path.join_in(flavor, dir, child.name)
+        match child.kind {
+            .Dir => collect_grep_files(full, include_ext, mut out)?,
+            .File => {
+                if include_ext is .Some(want) && !want.trim().is_empty() {
+                    let want_low = std.text.ascii_lower_str(want.trim())
+                    let got = match std.path.extension_view_in(flavor, child.name) {
+                        .Some(e) => std.text.ascii_lower_str(e.to_owned()),
+                        .None => "",
+                    }
+                    if got != want_low {
+                        continue
+                    }
+                }
+                out.push(move full)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn exec_bash_command(
+    ctx: bloodbath.project.ProjectContext,
+    mut store: OutputStore,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(command_raw) = bloodbath.client.json_field_str(args, "command") else {
+        return "Error: `command` is required."
+    }
+    let command = command_raw.trim()
+    if command.is_empty() {
+        return "Error: `command` must not be empty."
+    }
+    let timeout_s = bloodbath.client.json_field_u64(args, "timeout_secs") ?? 120u64
+    let capped = if timeout_s == 0u64 { 60u64 } else if timeout_s > 600u64 { 600u64 } else { timeout_s }
+
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.cwd = ctx.cwd.clone()
+    cmd.timeout_ns = capped * 1_000_000_000u64
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => return "Error executing command: ${kind}"
+    }
+    let code = exit_code_of(out.status)
+    let status = if out.timed_out { "TIMED OUT (${capped}s)" } else { "exit ${code} (${out.elapsed_ms}ms)" }
+    let body = combine_streams(out.stdout, out.stderr)
+    store.bound_output("bash", "Command `${command}` -> ${status}\n${body}")
+}
+
+priv fn url_encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push(s[i..(i + 1u64)])
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            let hi = (b >> 4u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..(hi + 1u64)])
+            out.push(hex[lo..(lo + 1u64)])
+        }
+    }
+    out
+}
+
+pub fn exec_google_search(
+    cfg: bloodbath.Config,
+    args: std.json.Value,
+) -> str needs { http.Client } {
+    let .Some(api_key) = cfg.serpapi_key else {
+        return "Google search is unavailable: SERPAPI_KEY is not configured. Set it via `/menu` -> Settings -> SerpAPI key."
+    }
+    if api_key.trim().is_empty() {
+        return "Google search is unavailable: SERPAPI_KEY is empty."
+    }
+    let .Some(query_raw) = bloodbath.client.json_field_str(args, "query") else {
+        return "Error: `query` is required."
+    }
+    let query = query_raw.trim()
+    if query.is_empty() {
+        return "Error: `query` must not be empty."
+    }
+    let num = bloodbath.client.json_field_u64(args, "num_results") ?? 5u64
+    let clamped = if num == 0u64 { 5u64 } else if num > 10u64 { 10u64 } else { num }
+    let url = "https://serpapi.com/search.json?engine=google&q=${url_encode_query(query)}&num=${clamped}&api_key=${url_encode_query(api_key.trim())}"
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.default())
+    let resp = try { http.Client.execute(req)? } catch {
+        e => return "Error performing Google search: ${e}"
+    }
+    let tb = std.bytes.Bytes.from_vec(resp.body.clone())
+    let body = tb.to_str() ?? ""
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return "SerpAPI error (HTTP ${resp.status}): ${body}"
+    }
+    let root = try { std.json.Value.parse(body)? } catch {
+        std.json.Bad { .. } => return "Error parsing SerpAPI response JSON."
+    }
+    let lines: Vec<str> = []
+    if root.get_view("organic_results") is .Some(ov) {
+        let arr = ov.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if i >= clamped { break }
+                let .Some(iv) = arr.at_view(i) else { continue }
+                let item = iv.to_owned()
+                let title = bloodbath.client.json_field_str(item, "title") ?? "(untitled)"
+                let link = bloodbath.client.json_field_str(item, "link") ?? ""
+                let snippet = bloodbath.client.json_field_str(item, "snippet") ?? ""
+                lines.push("${i + 1u64}. ${title}\n   ${link}\n   ${snippet}")
+            }
+        }
+    }
+    if lines.is_empty() {
+        "No organic search results returned for `${query}`."
+    } else {
+        "Search results for `${query}`:\n\n${std.text.join(lines, "\n\n")}"
+    }
+}
+
+pub fn exec_get_todo_items(
+    ctx: bloodbath.project.ProjectContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw_path = bloodbath.client.json_field_str(args, "file_path") ?? "TODO.md"
+    let resolved = ctx.resolve_path(raw_path)
+    let text = try { std.sys.Fs.read_text(resolved)? } catch {
+        std.sys.IoError { .. } => return "No `${ctx.root_relative(resolved)}` found in project.",
+        std.Malformed { .. } => return "Error: `${ctx.root_relative(resolved)}` is not valid UTF-8.",
+    }
+    let open: Vec<str> = []
+    let done: Vec<str> = []
+    let line_no: u64 = 0u64
+    for line in text.lines() {
+        line_no += 1u64
+        let t = line.trim()
+        if t.starts_with("- [ ] ") || t.starts_with("* [ ] ") {
+            open.push("L${line_no}: ${t[6u64..t.len()]}")
+        } else if t.starts_with("- [x] ") || t.starts_with("- [X] ") || t.starts_with("* [x] ") || t.starts_with("* [X] ") {
+            done.push("L${line_no}: ${t[6u64..t.len()]}")
+        }
+    }
+    let out = "TODO items in `${ctx.root_relative(resolved)}` (${open.len()} open, ${done.len()} completed):\n"
+    if !open.is_empty() {
+        out.push("\nOpen:\n- ")
+        out.push(std.text.join(open, "\n- "))
+        out.push("\n")
+    }
+    if !done.is_empty() {
+        out.push("\nCompleted:\n- ")
+        out.push(std.text.join(done, "\n- "))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn exec_mark_todo_complete(
+    ctx: bloodbath.project.ProjectContext,
+    mut cache: ReadFileCache,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(needle_raw) = bloodbath.client.json_field_str(args, "item_text") else {
+        return "Error: `item_text` is required."
+    }
+    let needle = std.text.ascii_lower_str(needle_raw.trim())
+    if needle.is_empty() {
+        return "Error: `item_text` must not be empty."
+    }
+    let raw_path = bloodbath.client.json_field_str(args, "file_path") ?? "TODO.md"
+    let resolved = ctx.resolve_path(raw_path)
+    let lock_path = "${resolved}.lock"
+
+    let res: str = try {
+        let lock = std.sys.Fs.lock_path(lock_path, .Exclusive)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let text = try { std.sys.Fs.read_text(resolved)? } catch {
+            std.sys.IoError { .. } => return "No `${ctx.root_relative(resolved)}` found.",
+            std.Malformed { .. } => return "Error: `${ctx.root_relative(resolved)}` is not valid UTF-8.",
+        }
+        let lines: Vec<str> = []
+        let matched_line: Option<str> = .None
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if matched_line.is_none()
+                && (trimmed.starts_with("- [ ] ") || trimmed.starts_with("* [ ] "))
+                && std.text.ascii_lower_str(trimmed).contains(needle)
+            {
+                let updated = line.replace("[ ]", "[x]")
+                matched_line = .Some(updated.trim())
+                lines.push(move updated)
+            } else {
+                lines.push(line.clone())
+            }
+        }
+        let .Some(done_desc) = matched_line else {
+            return "No open `- [ ]` item matching `${needle_raw.trim()}` found in `${ctx.root_relative(resolved)}`."
+        }
+        let out = std.text.join(lines, "\n")
+        if text.ends_with("\n") && !out.ends_with("\n") {
+            out.push("\n")
+        }
+        std.sys.Fs.write_atomic(resolved, out)?
+        cache.invalidate(resolved)
+        "Marked complete in `${ctx.root_relative(resolved)}`: ${done_desc}"
+    } catch {
+        std.sys.IoError { .. } => "Error locking or updating `${ctx.root_relative(resolved)}`."
+    }
+    res
+}
+
+pub fn exec_list_memory(mem: bloodbath.MemoryStore) -> str needs { std.sys.Fs } {
+    let entries = try { mem.list_entries()? } catch {
+        std.sys.IoError { .. } => return "Error listing project memory."
+    }
+    if entries.is_empty() {
+        return "Project memory is empty."
+    }
+    let lines: Vec<str> = []
+    for e in entries {
+        lines.push("- `${e.id}` (${e.kind}, ${e.size_bytes} bytes)")
+    }
+    "Project memory entries:\n${std.text.join(lines, "\n")}"
+}
+
+pub fn exec_read_memory(mem: bloodbath.MemoryStore, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let .Some(id) = bloodbath.client.json_field_str(args, "entry_id") else {
+        return "Error: `entry_id` is required."
+    }
+    try { mem.read_entry(id)? } catch {
+        std.sys.IoError { .. } => "Error reading memory entry `${id}`.",
+        std.Malformed { .. } => "Error: memory entry `${id}` is not valid UTF-8.",
+        bloodbath.client.AppError { msg } => msg,
+    }
+}
+
+pub fn exec_search_memory(mem: bloodbath.MemoryStore, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let .Some(pat) = bloodbath.client.json_field_str(args, "pattern") else {
+        return "Error: `pattern` is required."
+    }
+    let max_hits = bloodbath.client.json_field_u64(args, "max_hits") ?? 25u64
+    let hits = try { mem.search_entries(pat, max_hits)? } catch {
+        std.sys.IoError { .. } => return "Error searching memory."
+    }
+    if hits.is_empty() {
+        return "No memory matches for `${pat}`."
+    }
+    let lines: Vec<str> = []
+    for h in hits {
+        lines.push("- `${h.entry_id}:${h.line_number}`: ${h.snippet}")
+    }
+    "Memory matches (${hits.len()}):\n${std.text.join(lines, "\n")}"
+}

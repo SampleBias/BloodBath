@@ -1,0 +1,87 @@
+/// Turn recovery policies for rate limits, context overflow, output limits, and model rerouting.
+namespace bloodbath
+
+@derive(std.Eq)
+pub enum RecoveryAction {
+    RetryAfterWait { secs: u64 },
+    CompactAndRetry { target_budget: u32 },
+    SwitchModel { choice: bloodbath.client.RouteChoice },
+    ContinueFromLengthLimit,
+    Abort { reason: str },
+}
+
+pub fn decide_recovery(
+    err: bloodbath.client.LlmError,
+    attempt: u32,
+    current_model: str,
+    fallback_model: str,
+    retry_budget: u32,
+    tiers: Option<bloodbath.client.TierModels>,
+) -> RecoveryAction {
+    match err {
+        .RateLimited { retry_after_secs, msg } => {
+            if attempt == 0u32 && !fallback_model.trim().is_empty() && fallback_model != current_model {
+                return .SwitchModel {
+                    choice: bloodbath.client.RouteChoice {
+                        label: "fallback",
+                        model: fallback_model.clone(),
+                        note: .Some("rate-limit fallback"),
+                    },
+                }
+            }
+            if attempt < 3u32 {
+                let capped = if retry_after_secs > 60u64 { 60u64 } else if retry_after_secs == 0u64 { 5u64 } else { retry_after_secs }
+                return .RetryAfterWait { secs: capped }
+            }
+            .Abort { reason: msg.clone() }
+        }
+        .ContextLengthExceeded { msg } => {
+            if attempt < 2u32 {
+                return .CompactAndRetry { target_budget: retry_budget }
+            }
+            .Abort { reason: msg.clone() }
+        }
+        .ServerError { msg, .. } => {
+            if attempt < 2u32 {
+                return .RetryAfterWait { secs: (attempt.to_u64() + 1u64) * 3u64 }
+            }
+            if tiers is .Some(t) {
+                if bloodbath.client.replacement_for_failure(t, fallback_model, current_model, "server error") is .Some(rep) {
+                    return .SwitchModel { choice: rep }
+                }
+            }
+            .Abort { reason: msg.clone() }
+        }
+        .Transport { msg } => {
+            if attempt < 2u32 {
+                return .RetryAfterWait { secs: 2u64 }
+            }
+            .Abort { reason: msg.clone() }
+        }
+        .AuthFailed { msg, .. } => .Abort { reason: msg.clone() },
+        .InvalidRequest { msg, .. } => .Abort { reason: msg.clone() },
+        .MalformedStream { msg } => {
+            if attempt < 1u32 {
+                return .RetryAfterWait { secs: 1u64 }
+            }
+            .Abort { reason: msg.clone() }
+        }
+    }
+}
+
+pub fn decide_length_limit_recovery(
+    tiers: Option<bloodbath.client.TierModels>,
+    pinned_model: str,
+    current_model: str,
+    length_retries: u32,
+) -> RecoveryAction {
+    if length_retries >= 2u32 {
+        return .Abort { reason: "Model repeatedly hit max_completion_tokens output limit." }
+    }
+    if tiers is .Some(t) {
+        if bloodbath.client.replacement_for_failure(t, pinned_model, current_model, "output limit") is .Some(rep) {
+            return .SwitchModel { choice: rep }
+        }
+    }
+    .ContinueFromLengthLimit
+}

@@ -1,0 +1,139 @@
+/// Reusable SKILL.md discovery, frontmatter parsing, and prompt index rendering.
+namespace bloodbath
+
+priv const MAX_SKILL_INDEX_ENTRIES: u64 = 32u64
+priv const MAX_SKILL_DESCRIPTION_CHARS: u64 = 180u64
+
+@derive(std.Eq)
+pub struct SkillMetadata {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+    pub source: str,
+}
+
+pub struct SkillCatalog {
+    pub skills: Vec<SkillMetadata> = [],
+}
+
+pub fn SkillCatalog.discover(project_root: str, global_data_dir: str) -> SkillCatalog needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let roots: Vec<(str, str)> = [
+        ("workspace", std.path.join_in(flavor, std.path.join_in(flavor, project_root, ".bloodbath"), "skills")),
+        ("workspace", std.path.join_in(flavor, project_root, "skills")),
+        ("global", std.path.join_in(flavor, global_data_dir, "skills")),
+    ]
+    let seen: Map<str, bool> = Map.new()
+    let found: Vec<SkillMetadata> = []
+    for (source, root_dir) in roots {
+        let exists = std.sys.Fs.exists(root_dir) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let children = std.sys.Fs.list(root_dir) catch { std.sys.IoError { .. } => continue }
+        children.sort_by { a, b => a.name.cmp(b.name) }
+        for child in children {
+            if !(child.kind is .Dir) {
+                continue
+            }
+            let skill_file = std.path.join_in(flavor, std.path.join_in(flavor, root_dir, child.name), "SKILL.md")
+            let has_file = std.sys.Fs.exists(skill_file) catch { std.sys.IoError { .. } => false }
+            if !has_file {
+                continue
+            }
+            let content = try { std.sys.Fs.read_text(skill_file)? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let (name, desc) = parse_skill_frontmatter(content, child.name)
+            let key = std.text.ascii_lower_str(name)
+            if seen.get_view(key).is_some() {
+                continue
+            }
+            seen.insert(key, true)
+            let short_desc = if desc.len() > MAX_SKILL_DESCRIPTION_CHARS {
+                let cut = desc.floor_char_boundary(MAX_SKILL_DESCRIPTION_CHARS)
+                "${desc[0u64..cut]}..."
+            } else {
+                desc
+            }
+            found.push(SkillMetadata {
+                name,
+                description: short_desc,
+                path: skill_file,
+                source: source.clone(),
+            })
+        }
+    }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    SkillCatalog { skills: found }
+}
+
+pub fn parse_skill_frontmatter(content: str, fallback_name: str) -> (str, str) {
+    let lines: Vec<str> = []
+    for line in content.lines() {
+        lines.push(line.clone())
+    }
+    let name = fallback_name.clone()
+    let description = "Workflow skill"
+    if lines.len() >= 3u64 && lines[0u64].trim() == "---" {
+        let i: u64 = 1u64
+        while i < lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed == "---" {
+                break
+            }
+            let colon = trimmed.find(":") catch { std.NotFound { .. } => trimmed.len() }
+            if colon < trimmed.len() {
+                let k = std.text.ascii_lower_str(trimmed[0u64..colon].trim())
+                let v = trimmed[(colon + 1u64)..trimmed.len()].trim()
+                let cleaned = strip_matching_quotes(v)
+                if k == "name" && !cleaned.is_empty() {
+                    name = cleaned
+                } else if k == "description" && !cleaned.is_empty() {
+                    description = cleaned
+                }
+            }
+            i += 1u64
+        }
+    }
+    (name, description)
+}
+
+priv fn strip_matching_quotes(s: str) -> str {
+    if s.len() >= 2u64 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        s[1u64..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn SkillCatalog.is_empty(c: SkillCatalog) -> bool {
+    c.skills.is_empty()
+}
+
+pub fn SkillCatalog.find(c: SkillCatalog, name: str) -> Option<SkillMetadata> {
+    let target = std.text.ascii_lower_str(name.trim())
+    for s in c.skills {
+        if std.text.ascii_lower_str(s.name) == target {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn SkillCatalog.build_index_prompt(c: SkillCatalog) -> Option<str> {
+    if c.skills.is_empty() {
+        return .None
+    }
+    let out = "AVAILABLE SKILLS (load a skill on demand with `read_file` when its description matches the task):\n"
+    let shown: u64 = 0u64
+    for s in c.skills {
+        if shown >= MAX_SKILL_INDEX_ENTRIES {
+            break
+        }
+        out.push("- `${s.name}` (${s.source}): ${s.description} [path: `${s.path}`]\n")
+        shown += 1u64
+    }
+    .Some(out)
+}

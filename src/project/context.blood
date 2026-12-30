@@ -1,0 +1,206 @@
+/// Blood project root discovery, live working directory state, and path resolution.
+namespace bloodbath.project
+
+/// Holds the active working directory and discovered Blood/Git project root.
+@derive(std.Eq)
+pub struct ProjectContext {
+    pub cwd: str,
+    pub root: str,
+}
+
+pub fn is_blood_project_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let pkg = std.path.join_in(flavor, dir, "package.blood")
+    let ws = std.path.join_in(flavor, dir, "workspace.blood")
+    let has_pkg = std.sys.Fs.exists(pkg) catch { std.sys.IoError { .. } => false }
+    let has_ws = std.sys.Fs.exists(ws) catch { std.sys.IoError { .. } => false }
+    has_pkg || has_ws
+}
+
+pub fn has_project_marker(dir: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let git = std.path.join_in(flavor, dir, ".git")
+    let has_git = std.sys.Fs.exists(git) catch { std.sys.IoError { .. } => false }
+    has_git || is_blood_project_dir(dir)
+}
+
+pub fn discover_root_from(start: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let resolved = std.path.resolve(start) catch { std.sys.IoError { .. } => std.path.normalize(start) }
+    loop (cur: str = resolved.clone()) {
+        if has_project_marker(cur) {
+            break cur
+        }
+        let next_opt = std.path.parent_view_in(flavor, cur)
+        match next_opt {
+            .Some(parent) => {
+                let p = parent.to_owned()
+                if p == cur || p.is_empty() {
+                    break resolved
+                }
+                continue(p)
+            }
+            .None => break resolved,
+        }
+    }
+}
+
+pub fn ProjectContext.discover(cwd: str) -> ProjectContext needs { std.sys.Env, std.sys.Fs } {
+    let norm_cwd = std.path.resolve(cwd) catch { std.sys.IoError { .. } => std.path.normalize(cwd) }
+    if std.sys.Env.var("BLOODBATH_PROJECT_ROOT") is .Some(pinned) && !pinned.trim().is_empty() {
+        let root = std.path.resolve(pinned.trim()) catch { std.sys.IoError { .. } => std.path.normalize(pinned.trim()) }
+        return ProjectContext { cwd: norm_cwd, root }
+    }
+    let root = discover_root_from(norm_cwd)
+    if norm_cwd == root {
+        ProjectContext.from_root(root)
+    } else {
+        ProjectContext { cwd: norm_cwd, root }
+    }
+}
+
+pub fn ProjectContext.from_root(root: str) -> ProjectContext needs { std.sys.Fs } {
+    let norm = std.path.resolve(root) catch { std.sys.IoError { .. } => std.path.normalize(root) }
+    ProjectContext { cwd: norm.clone(), root: norm }
+}
+
+/// Resolve user/model input as an absolute path; relative paths resolve from project root.
+pub fn ProjectContext.resolve_path(ctx: ProjectContext, input: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return ctx.root.clone()
+    }
+    if trimmed == "~" {
+        return std.sys.home_dir() ?? ctx.root.clone()
+    }
+    if trimmed.starts_with("~/") {
+        if std.sys.home_dir() is .Some(home) {
+            let tail = trimmed[2u64..trimmed.len()].clone()
+            return std.path.join_in(flavor, home, tail)
+        }
+    }
+    if std.path.is_abs_in(flavor, trimmed) {
+        return std.path.normalize(trimmed)
+    }
+    let candidate = std.path.normalize(std.path.join_in(flavor, ctx.root, trimmed))
+    let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return candidate
+    }
+    if strip_repeated_root_prefix(ctx.root, trimmed) is .Some(stripped) {
+        return std.path.normalize(std.path.join_in(flavor, ctx.root, stripped))
+    }
+    candidate
+}
+
+pub fn ProjectContext.root_relative(ctx: ProjectContext, path: str) -> str {
+    let rel = std.path.relative(ctx.root, path)
+    if rel.starts_with("..") {
+        path.clone()
+    } else {
+        rel
+    }
+}
+
+pub fn ProjectContext.not_found_message(ctx: ProjectContext, requested: str, resolved: str) -> str {
+    let msg = "Path not found: requested `${requested}` resolved to `${resolved}` (project root: `${ctx.root}`)."
+    if !std.path.is_abs_in(std.path.host_flavor(), requested.trim()) {
+        if strip_repeated_root_prefix(ctx.root, requested.trim()) is .Some(stripped) {
+            msg.push(" The path appears to repeat the project root; try `${stripped}`.")
+        }
+    }
+    msg
+}
+
+priv fn path_segments(p: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    for part in p.split("/") {
+        if !part.is_empty() && part != "." {
+            segs.push(part.clone())
+        }
+    }
+    segs
+}
+
+pub fn strip_repeated_root_prefix(root: str, relative: str) -> Option<str> {
+    let root_segs = path_segments(root)
+    let rel_segs = path_segments(relative)
+    if root_segs.is_empty() || rel_segs.is_empty() {
+        return .None
+    }
+    let max_len = if root_segs.len() < rel_segs.len() { root_segs.len() } else { rel_segs.len() }
+    let prefix_len: u64 = max_len
+    while prefix_len >= 1u64 {
+        let matched: bool = true
+        let r_start = root_segs.len() - prefix_len
+        for j in 0u64..prefix_len {
+            if root_segs[r_start + j] != rel_segs[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let tail: Vec<str> = []
+            for k in prefix_len..rel_segs.len() {
+                tail.push(rel_segs[k].clone())
+            }
+            return .Some(std.text.join(tail, "/"))
+        }
+        prefix_len -= 1u64
+    }
+    .None
+}
+
+pub fn format_path_for_display(path: str) -> str needs { std.sys.Env } {
+    if std.sys.home_dir() is .Some(home) && !home.is_empty() {
+        if path == home {
+            return "~"
+        }
+        let prefix = "${home}/"
+        if path.starts_with(prefix) {
+            return "~/${path[prefix.len()..path.len()]}"
+        }
+    }
+    path.clone()
+}
+
+pub fn session_location_block(ctx: ProjectContext) -> str needs { std.sys.Env } {
+    let pinned = match std.sys.Env.var("BLOODBATH_PROJECT_ROOT") {
+        .Some(v) if !v.trim().is_empty() => true,
+        _ => false,
+    }
+    if ctx.cwd == ctx.root && !pinned {
+        return "Current working directory and project root: ${format_path_for_display(ctx.root)}"
+    }
+    let pin_note = if pinned {
+        "\n- Note: BLOODBATH_PROJECT_ROOT is set; tool paths resolve relative to project root above."
+    } else {
+        ""
+    }
+    "SESSION LOCATION:\n- Working directory: ${format_path_for_display(ctx.cwd)}\n- Project root: ${format_path_for_display(ctx.root)}${pin_note}\n\nUse these paths for this turn. After `!` shell mode or `!cd`, the working directory changes for Blood Bath and all tools."
+}
+
+/// Resolve a `!cd <path>` target relative to the current cwd and verify it is a directory.
+pub fn resolve_cd_target(current_cwd: str, target_input: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bloodbath.client.AppError } {
+    let flavor = std.path.host_flavor()
+    let trimmed = target_input.trim()
+    let candidate: str = if trimmed.is_empty() || trimmed == "~" {
+        std.sys.home_dir() ?? fail bloodbath.client.app_err("Could not resolve home directory")
+    } else if trimmed.starts_with("~/") {
+        let home = std.sys.home_dir() ?? fail bloodbath.client.app_err("Could not resolve home directory")
+        let tail = trimmed[2u64..trimmed.len()].clone()
+        std.path.join_in(flavor, home, tail)
+    } else if std.path.is_abs_in(flavor, trimmed) {
+        std.path.normalize(trimmed)
+    } else {
+        std.path.normalize(std.path.join_in(flavor, current_cwd, trimmed))
+    }
+    let stat = try { std.sys.Fs.stat(candidate)? } catch {
+        std.sys.IoError { .. } => fail bloodbath.client.app_err("Failed to change directory to `${candidate}`: directory does not exist")
+    }
+    if !(stat.kind is .Dir) {
+        fail bloodbath.client.app_err("Failed to change directory to `${candidate}`: not a directory")
+    }
+    std.path.resolve(candidate) catch { std.sys.IoError { .. } => candidate }
+}

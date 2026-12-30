@@ -1,0 +1,44 @@
+/// Project-specific documentation context stored in `.bloodbath/docs.md`.
+namespace bloodbath.project
+
+pub fn docs_path(root: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.join_in(flavor, std.path.join_in(flavor, root, ".bloodbath"), "docs.md")
+}
+
+pub fn read_docs(root: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = docs_path(root)
+    if !(std.sys.Fs.exists(path)?) {
+        return .None
+    }
+    let content = std.sys.Fs.read_text(path)?
+    if content.trim().is_empty() {
+        .None
+    } else {
+        .Some(content)
+    }
+}
+
+pub fn add_docs(root: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = docs_path(root)
+    let dir = std.path.join_in(std.path.host_flavor(), root, ".bloodbath")
+    std.sys.Fs.make_dir_all(dir)?
+    let existing = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let combined = if existing.trim().is_empty() {
+        content.clone()
+    } else {
+        "${existing.trim()}\n\n---\n\n${content}"
+    }
+    std.sys.write_text(path, combined)?
+}
+
+pub fn clear_docs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = docs_path(root)
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove_tree(path)?
+    }
+}

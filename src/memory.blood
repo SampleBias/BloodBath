@@ -1,0 +1,479 @@
+/// Persistent per-project memory (`MEMORY.md`, `topics/`, `transcripts/`) and autoDream consolidation.
+namespace bloodbath
+
+priv const INDEX_MAX_LINES: u64 = 160u64
+priv const INDEX_MAX_BYTES: u64 = 14_000u64
+priv const TOPIC_MAX_BYTES: u64 = 8_000u64
+priv const MEMORY_PROMPT_MAX_CHARS: u64 = 3_600u64
+priv const DREAM_MIN_HOURS: i64 = 24i64
+priv const DREAM_MIN_SESSIONS: u64 = 5u64
+priv const DREAM_MAX_TRANSCRIPTS: u64 = 8u64
+
+@derive(std.Eq)
+pub struct MemoryEntryInfo {
+    pub id: str,
+    pub kind: str,
+    pub path: str,
+    pub size_bytes: u64,
+}
+
+@derive(std.Eq)
+pub struct MemorySearchHit {
+    pub entry_id: str,
+    pub line_number: u64,
+    pub snippet: str,
+}
+
+@derive(std.Eq)
+pub struct MemoryStore {
+    pub root: str,
+    pub project_slug: str,
+    pub index_path: str,
+    pub topics_dir: str,
+    pub transcripts_dir: str,
+    pub state_path: str,
+    pub lock_path: str,
+}
+
+@derive(std.Eq)
+pub struct DreamOutcome {
+    pub ran: bool,
+    pub sessions_consolidated: u64,
+    pub reason: str,
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn u64_to_hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let shift: u64 = 60u64
+    loop {
+        let nib = (n >> shift) & 15u64
+        out.push(digits[nib..(nib + 1u64)])
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+    out
+}
+
+pub fn project_slug_for(project_root: str) -> str {
+    let leaf = match std.path.file_name_view_in(std.path.host_flavor(), project_root) {
+        .Some(v) => v.to_owned(),
+        .None => "project",
+    }
+    let clean: str = ""
+    for i in 0u64..leaf.len() {
+        let b = leaf.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            clean.push(leaf[i..(i + 1u64)])
+        } else {
+            clean.push("-")
+        }
+    }
+    if clean.is_empty() {
+        clean = "project"
+    }
+    let hash = fnv1a_64(project_root)
+    let hex = u64_to_hex(hash)
+    "${clean}-${hex}"
+}
+
+pub fn MemoryStore.open(data_dir: str, project_root: str) -> MemoryStore needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let slug = project_slug_for(project_root)
+    let root = std.path.join_in(flavor, std.path.join_in(flavor, data_dir, "memory"), slug)
+    let topics_dir = std.path.join_in(flavor, root, "topics")
+    let transcripts_dir = std.path.join_in(flavor, root, "transcripts")
+    std.sys.Fs.make_dir_all(topics_dir)?
+    std.sys.Fs.make_dir_all(transcripts_dir)?
+    let index_path = std.path.join_in(flavor, root, "MEMORY.md")
+    let state_path = std.path.join_in(flavor, root, "dream_state.json")
+    let lock_path = std.path.join_in(flavor, root, "dream.lock")
+    if !(std.sys.Fs.exists(index_path)?) {
+        let initial = "# Project Memory\n\nProject root: `${project_root}`\n\n## Key Facts\n\n## Recent Decisions\n"
+        std.sys.write_text(index_path, initial)?
+    }
+    MemoryStore {
+        root,
+        project_slug: slug,
+        index_path,
+        topics_dir,
+        transcripts_dir,
+        state_path,
+        lock_path,
+    }
+}
+
+pub fn MemoryStore.build_session_context(m: MemoryStore) -> Option<str> needs { std.sys.Fs } {
+    let content = try { std.sys.Fs.read_text(m.index_path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = content.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let clipped = if trimmed.len() > MEMORY_PROMPT_MAX_CHARS {
+        let cut = trimmed.floor_char_boundary(MEMORY_PROMPT_MAX_CHARS)
+        "${trimmed[0u64..cut]}\n...[truncated; use read_memory or search_memory for details]"
+    } else {
+        trimmed
+    }
+    .Some("PERSISTENT PROJECT MEMORY (from `MEMORY.md`; query details with `list_memory`, `read_memory`, `search_memory`):\n${clipped}")
+}
+
+pub fn MemoryStore.list_entries(m: MemoryStore) -> Vec<MemoryEntryInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<MemoryEntryInfo> = []
+    if std.sys.Fs.exists(m.index_path)? {
+        let st = std.sys.Fs.stat(m.index_path)?
+        out.push(MemoryEntryInfo {
+            id: "MEMORY.md",
+            kind: "index",
+            path: m.index_path.clone(),
+            size_bytes: st.len,
+        })
+    }
+    let flavor = std.path.host_flavor()
+    if std.sys.Fs.exists(m.topics_dir)? {
+        let children = std.sys.Fs.list(m.topics_dir)?
+        children.sort_by { a, b => a.name.cmp(b.name) }
+        for child in children {
+            if child.kind is .File {
+                let p = std.path.join_in(flavor, m.topics_dir, child.name)
+                let st = std.sys.Fs.stat(p)?
+                out.push(MemoryEntryInfo {
+                    id: "topics/${child.name}",
+                    kind: "topic",
+                    path: p,
+                    size_bytes: st.len,
+                })
+            }
+        }
+    }
+    if std.sys.Fs.exists(m.transcripts_dir)? {
+        let children = std.sys.Fs.list(m.transcripts_dir)?
+        children.sort_by { a, b => a.name.cmp(b.name) }
+        for child in children {
+            if child.kind is .File {
+                let p = std.path.join_in(flavor, m.transcripts_dir, child.name)
+                let st = std.sys.Fs.stat(p)?
+                out.push(MemoryEntryInfo {
+                    id: "transcripts/${child.name}",
+                    kind: "transcript",
+                    path: p,
+                    size_bytes: st.len,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn MemoryStore.read_entry(m: MemoryStore, entry_id: str, max_chars: u64 = 12_000u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodbath.client.AppError } {
+    let cleaned = entry_id.trim()
+    if cleaned.contains("..") || cleaned.starts_with("/") {
+        fail bloodbath.client.app_err("Invalid memory entry id: `${cleaned}`")
+    }
+    let flavor = std.path.host_flavor()
+    let target: str = if cleaned == "MEMORY.md" || cleaned == "index" {
+        m.index_path.clone()
+    } else if cleaned.starts_with("topics/") {
+        std.path.join_in(flavor, m.topics_dir, cleaned[7u64..cleaned.len()].clone())
+    } else if cleaned.starts_with("transcripts/") {
+        std.path.join_in(flavor, m.transcripts_dir, cleaned[12u64..cleaned.len()].clone())
+    } else {
+        std.path.join_in(flavor, m.topics_dir, cleaned)
+    }
+    if !(std.sys.Fs.exists(target)?) {
+        fail bloodbath.client.app_err("Memory entry not found: `${cleaned}`")
+    }
+    let text = std.sys.Fs.read_text(target)?
+    if text.len() > max_chars {
+        let cut = text.floor_char_boundary(max_chars)
+        "${text[0u64..cut]}\n...[truncated]"
+    } else {
+        text
+    }
+}
+
+pub fn MemoryStore.search_entries(
+    m: MemoryStore,
+    pattern: str,
+    max_hits: u64 = 25u64,
+) -> Vec<MemorySearchHit> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hits: Vec<MemorySearchHit> = []
+    let trimmed = pattern.trim()
+    if trimmed.is_empty() {
+        return hits
+    }
+    let compiled: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(trimmed, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let needle_low = std.text.ascii_lower_str(trimmed)
+    let entries = m.list_entries()?
+    for entry in entries {
+        if hits.len() >= max_hits {
+            break
+        }
+        let text = try { std.sys.Fs.read_text(entry.path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let line_no: u64 = 0u64
+        for line in text.lines() {
+            line_no += 1u64
+            let matched: bool = match compiled {
+                .Some(re) => regex.is_match(re, line),
+                .None => std.text.ascii_lower_str(line).contains(needle_low),
+            }
+            if matched {
+                let snippet = if line.len() > 240u64 {
+                    let cut = line.floor_char_boundary(240u64)
+                    "${line[0u64..cut]}..."
+                } else {
+                    line.clone()
+                }
+                hits.push(MemorySearchHit {
+                    entry_id: entry.id.clone(),
+                    line_number: line_no,
+                    snippet,
+                })
+                if hits.len() >= max_hits {
+                    break
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn MemoryStore.append_transcript(
+    m: MemoryStore,
+    session_id: str,
+    role: str,
+    text: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, m.transcripts_dir, "${session_id}.jsonl")
+    let obj = std.json.object()
+    obj.push("ts", bloodbath.client.json_str_val(std.time.format_rfc3339(std.sys.Clock.wall())))
+    obj.push("role", bloodbath.client.json_str_val(role))
+    obj.push("text", bloodbath.client.json_str_val(text))
+    let line = "${obj.finish().encode()}\n"
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line)?
+}
+
+pub fn MemoryStore.remember_fact(m: MemoryStore, topic: str, fact: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let clean_topic = topic.trim()
+    let clean_fact = fact.trim()
+    if clean_fact.is_empty() {
+        return
+    }
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !clean_topic.is_empty() && !clean_topic.contains("/") && !clean_topic.contains("..") {
+        let topic_file = if clean_topic.ends_with(".md") { clean_topic } else { "${clean_topic}.md" }
+        let topic_path = std.path.join_in(std.path.host_flavor(), m.topics_dir, topic_file)
+        let prev = if std.sys.Fs.exists(topic_path)? {
+            std.sys.Fs.read_text(topic_path)?
+        } else {
+            "# ${clean_topic}\n\n"
+        }
+        let updated = "${prev}- [${ts}] ${clean_fact}\n"
+        let bounded = clamp_tail(updated, TOPIC_MAX_BYTES)
+        std.sys.Fs.write_atomic(topic_path, bounded)?
+    }
+    let existing = if std.sys.Fs.exists(m.index_path)? {
+        std.sys.Fs.read_text(m.index_path)?
+    } else {
+        "# Project Memory\n\n"
+    }
+    let entry_line = if clean_topic.is_empty() {
+        "- ${clean_fact}\n"
+    } else {
+        "- [${clean_topic}] ${clean_fact}\n"
+    }
+    if existing.contains(clean_fact) {
+        return
+    }
+    let merged = "${existing}${entry_line}"
+    let trimmed = clamp_index(merged)
+    std.sys.Fs.write_atomic(m.index_path, trimmed)?
+}
+
+priv fn ceil_utf8(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+priv fn clamp_tail(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let drop_from = text.len() - max_bytes
+    let cut = ceil_utf8(text, drop_from)
+    text[cut..text.len()].clone()
+}
+
+priv fn clamp_index(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        lines.push(line.clone())
+    }
+    if lines.len() > INDEX_MAX_LINES {
+        let keep_start = lines.len() - INDEX_MAX_LINES
+        let kept: Vec<str> = []
+        for i in keep_start..lines.len() {
+            kept.push(lines[i].clone())
+        }
+        lines = kept
+    }
+    let joined = std.text.join(lines, "\n")
+    joined.push("\n")
+    clamp_tail(joined, INDEX_MAX_BYTES)
+}
+
+/// AutoDream consolidation: consolidates recent session transcripts into `MEMORY.md`
+/// when `force` is true or when at least `DREAM_MIN_HOURS` have elapsed and at least
+/// `DREAM_MIN_SESSIONS` new transcripts have accumulated.
+pub fn MemoryStore.maybe_run_dream(
+    m: MemoryStore,
+    force: bool,
+) -> DreamOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let last_dream_s: i64 = read_last_dream_epoch(m.state_path)
+    let transcripts = collect_transcripts(m.transcripts_dir)?
+
+    let eligible_count: u64 = 0u64
+    for path in transcripts {
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let mod_s = st.modified.ns / 1_000_000_000i64
+        if mod_s > last_dream_s {
+            eligible_count += 1u64
+        }
+    }
+
+    if !force {
+        let hours_since = (now_s - last_dream_s) / 3600i64
+        if last_dream_s > 0i64 && hours_since < DREAM_MIN_HOURS {
+            return DreamOutcome { ran: false, sessions_consolidated: 0u64, reason: "recent dream (<24h)" }
+        }
+        if eligible_count < DREAM_MIN_SESSIONS {
+            return DreamOutcome { ran: false, sessions_consolidated: 0u64, reason: "fewer than 5 sessions" }
+        }
+    }
+
+    let lock_opt = std.sys.Fs.try_lock_path(m.lock_path, .Exclusive)?
+    let .Some(lock) = lock_opt else {
+        return DreamOutcome { ran: false, sessions_consolidated: 0u64, reason: "another dream holds lock" }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let notes: Vec<str> = []
+    let consolidated: u64 = 0u64
+    let start_idx = if transcripts.len() > DREAM_MAX_TRANSCRIPTS {
+        transcripts.len() - DREAM_MAX_TRANSCRIPTS
+    } else {
+        0u64
+    }
+    for i in start_idx..transcripts.len() {
+        let path = transcripts[i]
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let first_user: Option<str> = .None
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let val = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => continue }
+            if bloodbath.client.json_field_str(val, "role") == .Some("user") {
+                if bloodbath.client.json_field_str(val, "text") is .Some(t) && !t.trim().is_empty() {
+                    let clean = t.trim().replace("\n", " ")
+                    let cut = if clean.len() > 140u64 { clean.floor_char_boundary(140u64) } else { clean.len() }
+                    first_user = .Some(clean[0u64..cut].clone())
+                    break
+                }
+            }
+        }
+        if first_user is .Some(summary) {
+            notes.push("- Session summary: ${summary}")
+            consolidated += 1u64
+        }
+    }
+
+    if !notes.is_empty() {
+        let existing = try { std.sys.Fs.read_text(m.index_path)? } catch {
+            std.sys.IoError { .. } => "# Project Memory\n\n",
+            std.Malformed { .. } => "# Project Memory\n\n",
+        }
+        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+        let merged = "${existing}\n## Consolidated (${ts})\n${std.text.join(notes, "\n")}\n"
+        let clamped = clamp_index(merged)
+        std.sys.Fs.write_atomic(m.index_path, clamped)?
+    }
+
+    let state = std.json.object()
+    state.push("last_dream_epoch_s", std.json.Value.from_i64(now_s))
+    state.push("sessions_consolidated", std.json.Value.from_u64(consolidated))
+    std.sys.Fs.write_atomic(m.state_path, state.finish().encode())?
+
+    DreamOutcome {
+        ran: true,
+        sessions_consolidated: consolidated,
+        reason: "consolidated",
+    }
+}
+
+priv fn read_last_dream_epoch(state_path: str) -> i64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(state_path)? } catch {
+        std.sys.IoError { .. } => return 0i64,
+        std.Malformed { .. } => return 0i64,
+    }
+    let val = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return 0i64 }
+    match val.get_view("last_dream_epoch_s") {
+        .Some(v) => v.to_owned().as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn collect_transcripts(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    if !(std.sys.Fs.exists(dir)?) {
+        return paths
+    }
+    let flavor = std.path.host_flavor()
+    let children = std.sys.Fs.list(dir)?
+    children.sort_by { a, b => a.name.cmp(b.name) }
+    for child in children {
+        if child.kind is .File && child.name.ends_with(".jsonl") {
+            paths.push(std.path.join_in(flavor, dir, child.name))
+        }
+    }
+    paths
+}
+
+pub fn MemoryStore.clear_all(m: MemoryStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(m.topics_dir)?
+    std.sys.Fs.remove_tree(m.transcripts_dir)?
+    std.sys.Fs.remove_tree(m.state_path)?
+    std.sys.Fs.make_dir_all(m.topics_dir)?
+    std.sys.Fs.make_dir_all(m.transcripts_dir)?
+    std.sys.write_text(m.index_path, "# Project Memory\n\n## Key Facts\n\n## Recent Decisions\n")?
+}

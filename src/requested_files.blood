@@ -1,0 +1,92 @@
+/// Preloads `.blood` and project files explicitly named in a user prompt using safe bounded nofollow reads.
+namespace bloodbath
+
+priv const PRELOAD_MAX_FILES: u64 = 4u64
+priv const PRELOAD_MAX_FILE_BYTES: u64 = 16_384u64
+priv const PRELOAD_MAX_TOTAL_BYTES: u64 = 32_768u64
+
+pub fn extract_candidate_paths(user_prompt: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for raw_tok in user_prompt.split(" ") {
+        let tok = strip_token_punct(raw_tok)
+        if tok.is_empty() || tok.starts_with("http://") || tok.starts_with("https://") || tok.contains("..") {
+            continue
+        }
+        if looks_like_project_file(tok) && !found.contains(tok) {
+            found.push(tok)
+        }
+    }
+    found
+}
+
+priv fn strip_token_punct(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && is_punct_wrapper(s.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_punct_wrapper(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn is_punct_wrapper(b: u8) -> bool {
+    b == '`' || b == '\'' || b == '"' || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == ',' || b == ';' || b == ':' || b == '.' && false
+        || b == '\n' || b == '\r' || b == '\t'
+}
+
+priv fn looks_like_project_file(tok: str) -> bool {
+    if tok == "package.blood" || tok == "workspace.blood" || tok == "TODO.md" || tok == "README.md" || tok == "AGENTS.md" || tok == "index.md" {
+        return true
+    }
+    let exts: [str; 8] = [".blood", ".md", ".json", ".toml", ".yaml", ".yml", ".sh", ".txt"]
+    for ext in exts {
+        if tok.ends_with(ext) && tok.len() > ext.len() {
+            return true
+        }
+    }
+    false
+}
+
+/// Safely preload explicitly named files (regular files only, O_NOFOLLOW, inside project root, bounded bytes).
+pub fn build_preloaded_files_block(
+    ctx: bloodbath.project.ProjectContext,
+    user_prompt: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates = extract_candidate_paths(user_prompt)
+    if candidates.is_empty() {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let blocks: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    for cand in candidates {
+        if blocks.len() >= PRELOAD_MAX_FILES || total_bytes >= PRELOAD_MAX_TOTAL_BYTES {
+            break
+        }
+        let resolved = ctx.resolve_path(cand)
+        if !std.path.is_under_in(flavor, resolved, ctx.root) {
+            continue
+        }
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded_nofollow(resolved, PRELOAD_MAX_FILE_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(bytes) = bytes_opt else { continue }
+        let text = try { bytes.to_str()? } catch { std.Malformed { .. } => continue }
+        if total_bytes + text.len() > PRELOAD_MAX_TOTAL_BYTES {
+            continue
+        }
+        total_bytes += text.len()
+        let rel = ctx.root_relative(resolved)
+        blocks.push("### `${rel}`\n```\n${text}\n```")
+    }
+    if blocks.is_empty() {
+        .None
+    } else {
+        .Some("PRELOADED REFERENCED FILES (already current; do not waste a round re-reading unless edited):\n\n${std.text.join(blocks, "\n\n")}")
+    }
+}

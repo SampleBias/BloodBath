@@ -1,0 +1,98 @@
+/// All-red framed interactive prompt, status bar, and portable stdin line/stream readers.
+namespace bloodbath.ui
+
+/// Read all remaining bytes from stdin (used by headless `bloodbath run` when task is piped).
+pub fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            break
+        }
+        if buf.len() > 2_000_000u64 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Buffered line reader over `std.sys.Stdio` so piped multi-line input and interactive TTYs both work cleanly.
+pub struct StdinReader {
+    pub pending: str = "",
+    pub eof: bool = false,
+}
+
+pub fn StdinReader.new() -> StdinReader {
+    StdinReader {}
+}
+
+pub fn StdinReader.read_line(mut r: StdinReader) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let nl = r.pending.find("\n") catch { std.NotFound { .. } => r.pending.len() }
+        if nl < r.pending.len() {
+            let line = r.pending[0u64..nl].clone()
+            r.pending = r.pending[(nl + 1u64)..r.pending.len()].clone()
+            if line.ends_with("\r") {
+                return .Some(line[0u64..(line.len() - 1u64)].clone())
+            }
+            return .Some(line)
+        }
+        if r.eof {
+            if r.pending.is_empty() {
+                return .None
+            }
+            let last = r.pending.clone()
+            r.pending = ""
+            return .Some(last)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            r.eof = true
+        } else {
+            let s = std.text.from_utf8_lossy(chunk.view_of())
+            r.pending.push(s)
+        }
+    }
+}
+
+/// Prompt the user for a single line with a red label.
+pub fn prompt_line(mut reader: StdinReader, label: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    write_out_quiet("${red_crimson_bold(label)} ")
+    reader.read_line()
+}
+
+/// Render the all-red Blood Bath status bar + framed `You>` prompt and read one user turn
+/// (supporting trailing `\` for multi-line drafts).
+pub fn read_chat_prompt(
+    mut reader: StdinReader,
+    provider_label: str,
+    model_id: str,
+    think_label: str,
+    context_used: u32,
+    context_budget: u32,
+    cwd_display: str,
+    shell_mode: bool,
+) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let ring = red_dim(format_context_ring(context_used.to_u64(), context_budget.to_u64()))
+    let mode_tag = if shell_mode { red_bright("SHELL") } else { red_crimson_bold(provider_label) }
+    let status = "${mode_tag} ${red_deep("│")} ${red_blood(model_id)} ${red_deep("│")} ${red_dim(think_label)} ${red_deep("│")} ${ring} ${red_deep("│")} ${red_dim(cwd_display)}"
+    write_out_quiet("${red_deep("╭─ ")}${status}\n")
+    let label = if shell_mode { red_bright("│ sh> ") } else { red_bright("│ You> ") }
+    write_out_quiet(label)
+
+    let first_opt = reader.read_line()
+    let .Some(first) = first_opt else { return .None }
+
+    let combined = first
+    while combined.ends_with("\\") {
+        combined = combined[0u64..(combined.len() - 1u64)].clone()
+        combined.push("\n")
+        write_out_quiet(red_deep("│  .. "))
+        let next_opt = reader.read_line()
+        let .Some(next) = next_opt else { break }
+        combined.push(next)
+    }
+    write_out_quiet("${red_deep("╰────────────────────────────────────────────────────────────────────────")}\n")
+    .Some(combined)
+}

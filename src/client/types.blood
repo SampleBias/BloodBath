@@ -1,0 +1,398 @@
+/// Shared LLM wire types, routing tiers, and application error type for Blood Bath.
+namespace bloodbath.client
+
+/// General application error carrying a human-readable message.
+@derive(std.Eq, std.Show)
+pub struct AppError {
+    pub msg: str,
+}
+
+pub fn app_err(msg: str) -> AppError {
+    AppError { msg: msg.clone() }
+}
+
+/// Per-request generation settings (model behavior, not transport).
+@derive(std.Eq)
+pub struct RequestTuning {
+    pub max_completion_tokens: u32 = 8_192u32,
+    pub temperature: f64 = 0.3,
+    pub reasoning_effort: Option<str> = .None,
+    pub service_tier: Option<str> = .None,
+}
+
+/// Jev 4-tier model configuration (prep, code, code-hard, quick).
+@derive(std.Eq)
+pub struct TierModels {
+    pub prep: str,
+    pub code: str,
+    pub code_hard: str,
+    pub quick: str,
+}
+
+pub fn TierModels.shared_model(t: TierModels) -> Option<str> {
+    let model = t.prep.trim()
+    if !model.is_empty()
+        && t.code.trim() == model
+        && t.code_hard.trim() == model
+        && t.quick.trim() == model
+    {
+        .Some(model)
+    } else {
+        .None
+    }
+}
+
+pub fn TierModels.direct_replacement(t: TierModels, pinned: str, failed: str) -> Option<RouteChoice> {
+    let .Some(shared) = t.shared_model() else { return .None }
+    if shared != failed {
+        .Some(RouteChoice { label: "direct", model: shared, note: .None })
+    } else if !pinned.trim().is_empty() && pinned != failed {
+        .Some(RouteChoice { label: "pinned", model: pinned.clone(), note: .Some("output limit") })
+    } else {
+        .None
+    }
+}
+
+/// Selected routing decision for a cloud turn.
+@derive(std.Eq)
+pub struct RouteChoice {
+    pub label: str,
+    pub model: str,
+    pub note: Option<str> = .None,
+}
+
+pub fn RouteChoice.is_fallback(c: RouteChoice) -> bool {
+    c.label == "pinned"
+}
+
+pub fn RouteChoice.status_line(c: RouteChoice) -> str {
+    if c.label == "direct" {
+        return "direct → ${c.model} (all tiers match)"
+    }
+    match c.note {
+        .Some(note) => "jev → ${c.label} ${c.model} (${note})",
+        .None => "jev → ${c.label} ${c.model}",
+    }
+}
+
+/// Function call details inside a tool call.
+@derive(std.Eq)
+pub struct FunctionCall {
+    pub name: str,
+    pub arguments: str,
+}
+
+/// Tool call emitted by the assistant.
+@derive(std.Eq)
+pub struct ToolCall {
+    pub id: str,
+    pub call_type: str = "function",
+    pub function: FunctionCall,
+}
+
+/// Message in a chat conversation.
+@derive(std.Eq)
+pub struct Message {
+    pub role: str,
+    pub content: Option<str> = .None,
+    pub tool_calls: Option<Vec<ToolCall>> = .None,
+    pub tool_call_id: Option<str> = .None,
+}
+
+/// Function definition advertised to the model.
+pub struct FunctionDef {
+    pub name: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+}
+
+/// OpenAI-compatible tool schema.
+pub struct Tool {
+    pub tool_type: str = "function",
+    pub function: FunctionDef,
+}
+
+/// Token usage reported by the provider.
+@derive(Copy, std.Eq)
+pub struct Usage {
+    pub prompt_tokens: Option<u32> = .None,
+    pub completion_tokens: Option<u32> = .None,
+    pub total_tokens: Option<u32> = .None,
+    pub cached_tokens_val: Option<u32> = .None,
+}
+
+pub fn Usage.cached_tokens(u: Usage) -> u32 {
+    u.cached_tokens_val ?? 0u32
+}
+
+pub fn Usage.billable_tokens(u: Usage) -> u32 {
+    let total: u32 = match u.total_tokens {
+        .Some(t) => t,
+        .None => (u.prompt_tokens ?? 0u32) + (u.completion_tokens ?? 0u32),
+    }
+    let cached = u.cached_tokens()
+    if total > cached { total - cached } else { 0u32 }
+}
+
+/// Streaming function delta.
+pub struct FunctionDelta {
+    pub name: Option<str> = .None,
+    pub arguments: Option<str> = .None,
+}
+
+/// Streaming tool call delta.
+pub struct ToolCallDelta {
+    pub index: u64 = 0u64,
+    pub id: Option<str> = .None,
+    pub call_type: Option<str> = .None,
+    pub function: Option<FunctionDelta> = .None,
+}
+
+/// Streaming content/reasoning/tool delta.
+pub struct Delta {
+    pub role: Option<str> = .None,
+    pub content: Option<str> = .None,
+    pub reasoning_content: Option<str> = .None,
+    pub reasoning_summaries: Vec<str> = [],
+    pub tool_calls: Vec<ToolCallDelta> = [],
+}
+
+/// Streaming choice entry.
+pub struct StreamChoice {
+    pub index: u64 = 0u64,
+    pub delta: Delta,
+    pub finish_reason: Option<str> = .None,
+}
+
+/// Decoded SSE chunk from an OpenAI-compatible stream.
+pub struct StreamChunk {
+    pub id: Option<str> = .None,
+    pub choices: Vec<StreamChoice> = [],
+    pub usage: Option<Usage> = .None,
+}
+
+// --- JSON Value encoding helpers ---
+
+pub fn json_str_val(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_bool_val(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn tool_call_to_json(tc: ToolCall) -> std.json.Value {
+    let fn_obj = std.json.object()
+    fn_obj.push("name", json_str_val(tc.function.name))
+    fn_obj.push("arguments", json_str_val(tc.function.arguments))
+    let o = std.json.object()
+    o.push("id", json_str_val(tc.id))
+    o.push("type", json_str_val(tc.call_type))
+    o.push("function", fn_obj.finish())
+    o.finish()
+}
+
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let raw: str = "["
+    let first: bool = true
+    for item in items {
+        if !first {
+            raw.push(",")
+        }
+        first = false
+        raw.push(item.encode())
+    }
+    raw.push("]")
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+pub fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for item in items {
+        vals.push(json_str_val(item))
+    }
+    json_list(vals)
+}
+
+pub fn message_to_json(m: Message) -> std.json.Value {
+    let b = std.json.object()
+    b.push("role", json_str_val(m.role))
+    if m.content is .Some(text) {
+        b.push("content", json_str_val(text))
+    }
+    if m.tool_calls is .Some(tcs) {
+        let vals: Vec<std.json.Value> = []
+        for tc in tcs {
+            vals.push(tool_call_to_json(tc))
+        }
+        b.push("tool_calls", json_list(vals))
+    }
+    if m.tool_call_id is .Some(id) {
+        b.push("tool_call_id", json_str_val(id))
+    }
+    b.finish()
+}
+
+pub fn tool_to_json(t: Tool) -> std.json.Value {
+    let fn_obj = std.json.object()
+    fn_obj.push("name", json_str_val(t.function.name))
+    fn_obj.push("description", json_str_val(t.function.description))
+    fn_obj.push("parameters", t.function.parameters.clone())
+    let o = std.json.object()
+    o.push("type", json_str_val(t.tool_type))
+    o.push("function", fn_obj.finish())
+    o.finish()
+}
+
+pub fn json_str(v: std.json.Value) -> Option<str> {
+    v.as_str()
+}
+
+pub fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.to_owned().as_str()
+}
+
+pub fn json_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.to_owned().as_bool()
+}
+
+pub fn json_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.to_owned().as_u64()
+}
+
+pub fn json_field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    let owned = field.to_owned()
+    if owned.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if owned.as_str() is .Some(s) {
+        let parsed = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .None }
+        return .Some(parsed)
+    }
+    .None
+}
+
+pub fn parse_usage(v: std.json.Value) -> Option<Usage> {
+    let prompt: Option<u32> = match json_field_u64(v, "prompt_tokens") {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+    let completion: Option<u32> = match json_field_u64(v, "completion_tokens") {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+    let total: Option<u32> = match json_field_u64(v, "total_tokens") {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+    let cached: Option<u32> = match v.get_view("prompt_tokens_details") {
+        .Some(details) => match json_field_u64(details.to_owned(), "cached_tokens") {
+            .Some(n) => .Some(n.to_u32()),
+            .None => .None,
+        }
+        .None => .None,
+    }
+    if prompt.is_none() && completion.is_none() && total.is_none() {
+        return .None
+    }
+    .Some(Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        cached_tokens_val: cached,
+    })
+}
+
+pub fn parse_stream_chunk(raw: str) -> StreamChunk fails { std.json.Bad } {
+    let root = std.json.Value.parse(raw)?
+    let id = json_field_str(root, "id")
+    let usage: Option<Usage> = match root.get_view("usage") {
+        .Some(u) => parse_usage(u.to_owned()),
+        .None => match root.get_view("x_groq") {
+            .Some(xg) => match xg.to_owned().get_view("usage") {
+                .Some(u) => parse_usage(u.to_owned()),
+                .None => .None,
+            }
+            .None => .None,
+        }
+    }
+    let choices: Vec<StreamChoice> = []
+    if root.get_view("choices") is .Some(cv) {
+        let arr = cv.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    let item = iv.to_owned()
+                    let idx = json_field_u64(item, "index") ?? 0u64
+                    let finish_reason = json_field_str(item, "finish_reason")
+                    let delta = match item.get_view("delta") {
+                        .Some(dv) => parse_delta(dv.to_owned()),
+                        .None => Delta {},
+                    }
+                    choices.push(StreamChoice { index: idx, delta, finish_reason })
+                }
+            }
+        }
+    }
+    StreamChunk { id, choices, usage }
+}
+
+pub fn parse_delta(v: std.json.Value) -> Delta {
+    let role = json_field_str(v, "role")
+    let content = json_field_str(v, "content")
+    let reasoning_content = json_field_str(v, "reasoning_content")
+    let summaries: Vec<str> = []
+    if json_field_str(v, "reasoning_summary") is .Some(s) {
+        summaries.push(move s)
+    } else if v.get_view("reasoning_details") is .Some(dv) {
+        let arr = dv.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    let item = iv.to_owned()
+                    if json_field_str(item, "type") == .Some("reasoning.summary") {
+                        if json_field_str(item, "summary") is .Some(s) {
+                            summaries.push(move s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tool_calls: Vec<ToolCallDelta> = []
+    if v.get_view("tool_calls") is .Some(tcv) {
+        let arr = tcv.to_owned()
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(iv) {
+                    let item = iv.to_owned()
+                    let idx = json_field_u64(item, "index") ?? 0u64
+                    let id = json_field_str(item, "id")
+                    let call_type = json_field_str(item, "type")
+                    let function: Option<FunctionDelta> = match item.get_view("function") {
+                        .Some(fv) => {
+                            let fo = fv.to_owned()
+                            .Some(FunctionDelta {
+                                name: json_field_str(fo, "name"),
+                                arguments: json_field_str(fo, "arguments"),
+                            })
+                        }
+                        .None => .None,
+                    }
+                    tool_calls.push(ToolCallDelta { index: idx, id, call_type, function })
+                }
+            }
+        }
+    }
+    Delta {
+        role,
+        content,
+        reasoning_content,
+        reasoning_summaries: summaries,
+        tool_calls,
+    }
+}

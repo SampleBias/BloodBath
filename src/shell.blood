@@ -1,0 +1,58 @@
+/// Interactive shell mode (`!`) and one-shot `!<cmd>` execution with live `!cd` directory tracking.
+namespace bloodbath
+
+/// Execute a single shell command (e.g. from `!<cmd>` or inside `!` shell mode).
+/// Updates `ctx` in place when the command is `cd <dir>`.
+pub fn run_shell_line(
+    mut ctx: bloodbath.project.ProjectContext,
+    raw_command: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let trimmed = raw_command.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    if trimmed == "cd" || trimmed.starts_with("cd ") {
+        let target = if trimmed.len() > 2u64 { trimmed[2u64..trimmed.len()].trim() } else { "~" }
+        let new_cwd_opt: Option<str> = try { .Some(bloodbath.project.resolve_cd_target(ctx.cwd, target)?) } catch {
+            bloodbath.client.AppError { msg } => {
+                bloodbath.ui.print_error(msg)
+                .None
+            }
+        }
+        if new_cwd_opt is .Some(new_cwd) {
+            ctx = bloodbath.project.ProjectContext.discover(new_cwd)
+            bloodbath.ui.display_cwd(ctx.cwd)
+            return true
+        }
+        return false
+    }
+
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", trimmed.clone()]
+    cmd.cwd = ctx.cwd.clone()
+    cmd.timeout_ns = 300_000_000_000u64
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            bloodbath.ui.print_error("Shell execution failed: ${kind}")
+            return false
+        }
+    }
+    if !out.stdout.is_empty() {
+        bloodbath.ui.write_out_quiet(bloodbath.ui.red_crimson(out.stdout))
+        if !out.stdout.ends_with("\n") {
+            bloodbath.ui.write_out_quiet("\n")
+        }
+    }
+    if !out.stderr.is_empty() {
+        bloodbath.ui.write_out_quiet(bloodbath.ui.red_warn(out.stderr))
+        if !out.stderr.ends_with("\n") {
+            bloodbath.ui.write_out_quiet("\n")
+        }
+    }
+    let code = bloodbath.tools.exit_code_of(out.status)
+    if code != 0i32 {
+        bloodbath.ui.print_info("Shell exited with code ${code}")
+    }
+    code == 0i32
+}

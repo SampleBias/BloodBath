@@ -1,0 +1,110 @@
+/// Context compaction: provider summary prompt builder, local fallback summary, and JSONL archiving.
+namespace bloodbath
+
+priv const LOCAL_SUMMARY_MAX_CHARS: u64 = 3_200u64
+
+pub fn build_compaction_summary_messages(messages: Vec<bloodbath.client.Message>) -> Vec<bloodbath.client.Message> {
+    let transcript: str = ""
+    for i in 1u64..messages.len() {
+        let m = messages[i]
+        let body = m.content ?? ""
+        let cut = if body.len() > 600u64 { body.floor_char_boundary(600u64) } else { body.len() }
+        transcript.push("[${m.role}] ${body[0u64..cut]}\n")
+    }
+    [
+        bloodbath.client.Message {
+            role: "system",
+            content: .Some("Summarize this coding session concisely in bullet points: user goals, files read/edited, key findings, Blood compiler/test outcomes, and next steps. Preserve exact file paths and error messages."),
+        },
+        bloodbath.client.Message {
+            role: "user",
+            content: .Some(transcript),
+        },
+    ]
+}
+
+pub fn build_local_summary(messages: Vec<bloodbath.client.Message>) -> str {
+    let out = "Compacted conversation summary (local archive fallback):\n"
+    let turns: u64 = 0u64
+    for i in 1u64..messages.len() {
+        let m = messages[i]
+        if m.role == "user" || m.role == "assistant" {
+            let body = (m.content ?? "").trim().replace("\n", " ")
+            if body.is_empty() {
+                continue
+            }
+            let cut = if body.len() > 180u64 { body.floor_char_boundary(180u64) } else { body.len() }
+            let line = "- [${m.role}] ${body[0u64..cut]}\n"
+            if out.len() + line.len() > LOCAL_SUMMARY_MAX_CHARS {
+                out.push("... (older turns archived)\n")
+                break
+            }
+            out.push(line)
+            turns += 1u64
+        }
+    }
+    if turns == 0u64 {
+        "Compacted conversation summary: earlier context archived."
+    } else {
+        out
+    }
+}
+
+pub fn archive_messages_jsonl(
+    messages_dir: str,
+    session_id: str,
+    messages: Vec<bloodbath.client.Message>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(messages_dir)?
+    let ts_ns = std.sys.Clock.wall().ns
+    let path = std.path.join_in(std.path.host_flavor(), messages_dir, "compact_${session_id}_${ts_ns}.jsonl")
+    let out: str = ""
+    for m in messages {
+        out.push(bloodbath.client.message_to_json(m).encode())
+        out.push("\n")
+    }
+    std.sys.write_text(path, out)?
+    path
+}
+
+pub fn apply_compaction_summary(
+    mut conv: Conversation,
+    summary: str,
+    preserve_recent: u64 = 4u64,
+) {
+    if conv.messages.is_empty() {
+        return
+    }
+    let sys = conv.messages[0u64].clone()
+    let pinned: Vec<bloodbath.client.Message> = []
+    for idx in conv.pinned_indices {
+        if idx > 0u64 && idx < conv.messages.len() {
+            pinned.push(conv.messages[idx].clone())
+        }
+    }
+    let total = conv.messages.len()
+    let tail_start: u64 = if total > 1u64 + preserve_recent { total - preserve_recent } else { 1u64 }
+    while tail_start < total && conv.messages[tail_start].role == "tool" {
+        tail_start += 1u64
+    }
+    let tail: Vec<bloodbath.client.Message> = []
+    for i in tail_start..total {
+        tail.push(conv.messages[i].clone())
+    }
+    let rebuilt: Vec<bloodbath.client.Message> = [sys]
+    let new_pins: Vec<u64> = []
+    for p in pinned {
+        new_pins.push(rebuilt.len())
+        rebuilt.push(p.clone())
+    }
+    rebuilt.push(bloodbath.client.Message {
+        role: "user",
+        content: .Some("[CONVERSATION SUMMARY]\n${summary}"),
+    })
+    for t in tail {
+        rebuilt.push(t.clone())
+    }
+    conv.messages = rebuilt
+    conv.pinned_indices = new_pins
+    conv.request_floor = 1u64
+}

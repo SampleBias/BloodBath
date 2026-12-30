@@ -1,0 +1,80 @@
+namespace bloodbath
+
+priv fn parse_fails(args: Vec<str>) -> bool {
+    let ok = try {
+        let _ = parse_cli(args)?
+        true
+    } catch {
+        CliError { .. } => false
+    }
+    !ok
+}
+
+test "cli entry points and help/version" {
+    assert parse_cli([])? == .Interactive
+    assert parse_cli(["unexpected"])? == .Interactive
+    assert parse_cli(["-V"])? == .Version
+    assert parse_cli(["--version"])? == .Version
+    assert parse_cli(["--help"])? == .Help
+    assert parse_cli(["run", "--ut", "-h"])? == .Help
+    assert parse_fails(["--ut", "run", "task"])
+    assert parse_cli(["run"])? == .Run { args: RunArgs {} }
+    assert parse_cli(["run", "-"])? == .Run { args: RunArgs {} }
+}
+
+test "cli parses all run options and verifier positional separator" {
+    let parsed = parse_cli([
+        "run", "--ut", "--model", "m/1", "--max-rounds", "7", "--report", "out/r.json", "fix build",
+    ])?
+    assert parsed == .Run {
+        args: RunArgs {
+            task: .Some("fix build"),
+            ut: true,
+            role: .Implementer,
+            model: .Some("m/1"),
+            max_rounds: .Some(7u32),
+            report: .Some("out/r.json"),
+        },
+    }
+    let ver = parse_cli(["run", "--role", "verifier", "--", "--odd task"])?
+    assert ver == .Run {
+        args: RunArgs {
+            task: .Some("--odd task"),
+            ut: false,
+            role: .Verifier,
+            model: .None,
+            max_rounds: .None,
+            report: .None,
+        },
+    }
+}
+
+test "cli rejects malformed run arguments" {
+    assert parse_fails(["run", "--role"])
+    assert parse_fails(["run", "--role", "explorer"])
+    assert parse_fails(["run", "--model", " "])
+    assert parse_fails(["run", "--max-rounds", "0"])
+    assert parse_fails(["run", "--max-rounds", "many"])
+    assert parse_fails(["run", "--report"])
+    assert parse_fails(["run", "--report", "--ut", "task"])
+    assert parse_fails(["run", "--unknown"])
+    assert parse_fails(["run", "one", "two"])
+    assert parse_fails(["run", "--ut", "--role", "verifier"])
+}
+
+test "verifier role blocks mutators and rewriting blood subcommands" {
+    assert AgentRole.Verifier.check_call("read_file", r#"{"file_path":"src/main.blood"}"#).is_none()
+    assert AgentRole.Verifier.check_call("edit_file", "{}").is_some()
+    assert AgentRole.Verifier.check_call("execute_bash_command", "{}").is_some()
+    assert AgentRole.Verifier.check_call("run_independent_review", "{}").is_some()
+    assert AgentRole.Implementer.check_call("edit_file", "{}").is_none()
+
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"check","extra_args":["--all-errors"]}"#).is_none()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"lint","extra_args":["--dead"]}"#).is_none()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"lint","extra_args":["--fix"]}"#).is_some()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"test","extra_args":["-k","foo"]}"#).is_none()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"test","extra_args":["--update"]}"#).is_some()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"build","extra_args":["-o","evil"]}"#).is_some()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"pkg","extra_args":["add","x"]}"#).is_some()
+    assert AgentRole.Verifier.check_call("run_blood", r#"{"subcommand":"rewrite","extra_args":["--apply"]}"#).is_some()
+}
