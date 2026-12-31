@@ -71,6 +71,7 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
     let metrics = MetricsRecorder.new(cfg.metrics_file, session_id)
     let reader = bloodbath.ui.StdinReader.new()
     let shell_mode: bool = false
+    let shell_history: Vec<str> = []
 
     bloodbath.ui.display_mode_header()
     bloodbath.ui.display_cwd(bloodbath.project.format_path_for_display(ctx.cwd))
@@ -84,17 +85,32 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
         let ctx_used = conv.last_prompt_tokens ?? estimate_messages_tokens(conv.messages)
         let cwd_disp = bloodbath.project.format_path_for_display(ctx.cwd)
 
-        let .Some(raw_input) = bloodbath.ui.read_chat_prompt(
-            mut reader,
-            mut ui.header,
-            cfg.llm_provider.as_env_value(),
-            model_id,
-            think_label,
-            ctx_used,
-            cfg.context_token_budget,
-            cwd_disp,
-            shell_mode,
-        ) else {
+        let raw_opt: Option<str> = if shell_mode {
+            bloodbath.ui.read_shell_prompt(
+                mut reader,
+                mut ui.header,
+                model_id,
+                think_label,
+                ctx_used,
+                cfg.context_token_budget,
+                ctx.cwd,
+                cwd_disp,
+                shell_history,
+            )
+        } else {
+            bloodbath.ui.read_chat_prompt(
+                mut reader,
+                mut ui.header,
+                cfg.llm_provider.as_env_value(),
+                model_id,
+                think_label,
+                ctx_used,
+                cfg.context_token_budget,
+                cwd_disp,
+                false,
+            )
+        }
+        let .Some(raw_input) = raw_opt else {
             bloodbath.ui.write_out_quiet("\n")
             break
         }
@@ -119,6 +135,9 @@ priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Fs
         }
         if shell_mode || trimmed.starts_with("!") {
             let sh_cmd = if shell_mode { trimmed } else { trimmed[1u64..trimmed.len()].trim() }
+            if shell_mode && (shell_history.is_empty() || shell_history[shell_history.len() - 1u64] != sh_cmd) {
+                shell_history.push(sh_cmd.clone())
+            }
             let _ = run_shell_line(mut ctx, mut ui.header, sh_cmd)
             if shell_mode { continue }
             executor.ctx = ctx.clone()

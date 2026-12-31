@@ -55,7 +55,7 @@ pub fn fit_label(label: str, width: u64) -> str {
 
 /// Drop optional fields as the window shrinks. Widths exclude styling and
 /// leave the last column clear so a terminal never wraps the prompt frame.
-priv fn prompt_status(mode: str, model: str, thinking: str, cols: u64, ring: str, cwd: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+pub fn prompt_status(mode: str, model: str, thinking: str, cols: u64, ring: str, cwd: str) -> str needs { std.sys.Env, std.sys.Stdio } {
     let limit = if cols == 0u64 { 120u64 } else { cols - 1u64 }
     let sep = border(" │ ")
     let status = "${border("╭─ ")}${accent(mode)}"

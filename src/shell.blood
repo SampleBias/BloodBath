@@ -80,7 +80,8 @@ pub fn run_shell_line(
         return true
     }
     if trimmed == "cd" || trimmed.starts_with("cd ") {
-        let target = if trimmed.len() > 2u64 { trimmed[2u64..trimmed.len()].trim() } else { "~" }
+        let raw_target = if trimmed.len() > 2u64 { trimmed[2u64..trimmed.len()].trim() } else { "~" }
+        let target = unquote_shell_word(raw_target)
         let new_cwd_opt: Option<str> = try { .Some(bloodbath.project.resolve_cd_target(ctx.cwd, target)?) } catch {
             bloodbath.client.AppError { msg } => {
                 bloodbath.ui.print_error(msg)
