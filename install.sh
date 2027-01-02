@@ -10,8 +10,8 @@ if ! command -v blood >/dev/null 2>&1; then
 fi
 
 cd "$SCRIPT_DIR"
-echo "Locking dependencies and verifying Blood Bath..."
-blood pkg lock
+echo "Fetching locked dependencies and verifying Blood Bath..."
+blood pkg fetch
 blood check
 blood test
 

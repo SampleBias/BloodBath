@@ -93,7 +93,7 @@ pub fn read_chat_prompt(
     context_budget: u32,
     cwd_display: str,
     shell_mode: bool,
-) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     header.refresh()
     let ring = format_context_ring(context_used.to_u64(), context_budget.to_u64())
     let mode = if shell_mode { "SHELL" } else { provider_label.clone() }

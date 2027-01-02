@@ -81,7 +81,7 @@ priv fn read_shell_line_raw(
     cwd: str,
     cols: u64,
     history: Vec<str>,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     let stdin = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin) }
     let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => return .None }
@@ -321,7 +321,7 @@ pub fn read_shell_prompt(
     cwd: str,
     cwd_display: str,
     history: Vec<str>,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     header.refresh()
     let ring = format_context_ring(context_used.to_u64(), context_budget.to_u64())
     let status = prompt_status("SHELL", model_id, think_label, header.cols, ring, cwd_display)

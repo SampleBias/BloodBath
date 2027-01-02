@@ -94,6 +94,20 @@ test "LSP Content-Length framer round-trips JSON-RPC frames" {
     assert popped is .Some((got, rest)) && got == body && rest.is_empty()
 }
 
+test "diagnostic fallback follows the default Blood installation across upgrades" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let dir = "/home/test/.blood/default/share/skill/references"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/errors.md", "type_mismatch | expected a different type\nunknown_field | no such field\n")?
+        let ctx = bloodbath.project.ProjectContext.from_root("/repo")
+        let args = std.json.Value.parse(r#"{"code":"type_mismatch"}"#)?
+        let explanation = exec_explain_blood_diagnostic(ctx, args)
+        assert explanation.contains("expected a different type")
+        assert !explanation.contains("unknown_field")
+    }
+}
+
 test "blood_tools diagnostic JSON summarizer handles check and lint output" {
     let check_json = "{\"ok\":false,\"diagnostics\":[\"src/main.blood:4:5: moved_read_param\"]}"
     let cs = summarize_blood_json("check", check_json, "")

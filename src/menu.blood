@@ -7,7 +7,7 @@ pub fn run_settings_menu(
     mut mem: Option<MemoryStore>,
     mut reader: bloodbath.ui.StdinReader,
     mut header: bloodbath.ui.LaunchHeader,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc, http.Client } {
     loop {
         header.refresh()
         let prov = cfg.llm_provider.as_env_value()
@@ -101,7 +101,7 @@ priv const JEV_TIERS: [bloodbath.client.JevTier; 4] = [.Prep, .Code, .CodeHard, 
 
 priv fn menu_cloud_settings(
     mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, std.sys.Clock, http.Client } {
     let name = provider_name(provider)
     let groq = provider is .Groq
     let model = if groq { cfg.groq_model.clone() } else { cfg.openrouter_model.clone() }
@@ -157,7 +157,7 @@ priv fn menu_cloud_settings(
 
 pub fn choose_provider_model(
     mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, std.sys.Clock, http.Client } {
     if provider is .LmStudio {
         bloodbath.ui.print_info("Use /model <id> for LM Studio.")
         return
@@ -179,7 +179,7 @@ pub fn choose_provider_model(
 
 priv fn choose_jev_models(
     mut cfg: Config, provider: LlmProvider, mut reader: bloodbath.ui.StdinReader, mut header: bloodbath.ui.LaunchHeader,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, std.sys.Clock, http.Client } {
     let name = provider_name(provider)
     bloodbath.ui.print_info("Loading ${name} models for Jev…")
     let catalog = bloodbath.client.load_model_catalog(cfg, provider, false)

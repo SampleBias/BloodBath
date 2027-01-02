@@ -15,23 +15,29 @@ Blood Bath is a terminal coding agent written in [Blood](https://github.com/anom
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) toolchain (`v0.0.28+`) with Clang 16+ and LLD on `PATH`
+- [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), pinned in [package.blood](package.blood). See the [Blood version log](#blood-version-log) for upgrade history.
+- Clang and LLD on `PATH`. Use Clang 16+ on x86-64 and Clang 18+ on Linux or macOS arm64. Apple Clang 17+ also works on macOS arm64.
 - An API key for **Groq** or **OpenRouter**, or a local **LM Studio** server
 
 ## Install
 
+Follow [Blood’s setup instructions](https://github.com/anomalyco/blood#get-started) first. If you already have v0.0.28, run `blood toolchain install 0.0.30` to keep both versions installed. Unset `BLOOD_TOOLCHAIN` if it overrides the project pin.
+
 ```sh
+export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/SampleBias/BloodBath.git
 cd BloodBath
 ./install.sh
 ```
 
-`install.sh` locks dependencies, runs `blood check` and `blood test`, and installs `bloodbath` to `~/.local/bin/bloodbath`.
+`install.sh` fetches the dependencies in [package.lock](package.lock), runs `blood check` and `blood test`, and installs `bloodbath` to `~/.local/bin/bloodbath`. To upgrade an existing checkout, pull the changes and rerun `./install.sh`.
 
-To build in place instead:
+If Blood warns that your Clang version can miscompile optimized loops, select another supported compiler with `BLOOD_CC=/path/to/clang ./install.sh`.
+
+You can also build in place with the locked dependencies.
 
 ```sh
-blood pkg lock
+blood pkg fetch
 blood build --release -o bloodbath
 ```
 
@@ -117,6 +123,15 @@ Precedence: **shell environment > project `.env` > `~/.bloodbath/.env`**.
 ## Local benchmarks
 
 Run `BLOOD_JOBS=2 blood bench --samples 11` to measure conversation selection, chat request encoding, stream decoding and numbered file ranges. The fixtures run offline. The times exclude provider and network latency.
+
+## Blood version log
+
+| Date | Blood toolchain | Changes in Blood Bath |
+| --- | --- | --- |
+| 2027-01-01 | [v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) | Pinned the compiler and updated all seven locked packages. Added the `std.os.Libc` service required for terminal sizing and raw shell input. Diagnostic help now follows the default Blood installation. |
+| 2026-12-30 | [v0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) | Initial dependency lock. The compiler version was unpinned. |
+
+For each toolchain upgrade, follow `blood guide upgrading`, update `package.blood` and `package.lock` together, and run the [four verification commands](AGENTS.md#build--verification-gates). Add the new version and any required migration steps at the top of this log.
 
 ## License
 

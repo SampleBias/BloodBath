@@ -202,7 +202,7 @@ test "thinking output batches text, preserves newlines and does no work when sil
 }
 
 test "piped reader handles CRLF, a multi-line draft, non-ASCII input and EOF" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Stdio.Capture.feed_text("one\\\r\ntwo 🩸\nlast")
         let reader = StdinReader.new()
         let header = LaunchHeader { cols: 40u64 }

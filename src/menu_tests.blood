@@ -33,7 +33,7 @@ priv fn groq_stub() -> http.ClientStubConfig {
 }
 
 priv fn enter_settings(mut cfg: Config, input: str) -> str needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Fs, std.sys.Tty, http.Client,
+    std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Fs, std.sys.Tty, std.os.Libc, http.Client,
 } fails { std.Malformed } {
     let ctx = bloodbath.project.ProjectContext.from_root("/work")
     let mem: Option<MemoryStore> = .None
@@ -50,7 +50,7 @@ priv fn enter_settings(mut cfg: Config, input: str) -> str needs {
 
 test "OpenRouter settings browse Programming in provider order and select from another category" {
     provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         let text = enter_settings(mut cfg, "3\n2\nc\n1\n1\n0\n")?
@@ -68,7 +68,7 @@ test "OpenRouter settings browse Programming in provider order and select from a
 
 test "Groq settings page through all active models and confirm non-chat choices" {
     provide { http.Client.Stub(groq_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         cfg.groq_api_key = .Some("test-only")
@@ -84,7 +84,7 @@ test "Groq settings page through all active models and confirm non-chat choices"
 
 test "OpenRouter Jev edits all four tiers from one catalog without changing the direct model" {
     provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         cfg.openrouter_api_key = .Some("test-only")
@@ -108,7 +108,7 @@ test "OpenRouter Jev edits all four tiers from one catalog without changing the 
 
 test "Groq Jev can keep a tier, choose from a category or page, and use a manual model ID" {
     provide { http.Client.Stub(groq_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         cfg.groq_api_key = .Some("test-only")
@@ -127,7 +127,7 @@ test "Groq Jev can keep a tier, choose from a category or page, and use a manual
 
 test "Jev cancel, EOF and keeping all tiers leave settings untouched" {
     provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         let initial = cfg.jev_tier_models()
@@ -143,7 +143,7 @@ test "Jev cancel, EOF and keeping all tiers leave settings untouched" {
 
 test "model picker refresh retains the current category and search, and rejects invalid numbers" {
     provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         let text = enter_settings(mut cfg, "3\n2\nc 5\n/large\nr\n-1\n9999999999999999999999999\ni 1\n\n1\n0\n")?
@@ -156,7 +156,7 @@ test "model picker refresh retains the current category and search, and rejects 
 
 test "cloud settings show the selected provider's current four Jev assignments" {
     provide { http.Client.Stub(openrouter_stub()), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         let cfg = Config.load_in("/data", false)?
         cfg.jev_model_code = "lab/router-code"
         cfg.groq_jev_models.code = "lab/groq-code"
@@ -177,7 +177,7 @@ test "unavailable categories leave the full OpenRouter catalog searchable" {
         ]}"#),
     ] }
     provide { http.Client.Stub(move stub), std.sys.MemFs(), std.sys.Clock.Test,
-        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test, std.sys.FsSys, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc } {
         std.sys.Env.Test.set("BLOODBATH_ROOT", "/work")
         let cfg = Config.load_in("/data", false)?
         let text = enter_settings(mut cfg, "3\n2\nc invalid\nc science\n/unknown\na\nt\n1\n0\n")?

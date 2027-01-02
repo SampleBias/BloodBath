@@ -66,7 +66,7 @@ pub fn run_turn(
     metrics: MetricsRecorder,
     user_input: str,
     pin_message: bool,
-) -> TurnOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
+) -> TurnOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc, http.Client } {
     let timer = std.time.Timer.start()
     let .Some((api_key, base_url, default_model)) = cfg.effective_chat_params() else {
         return TurnOutcome {
@@ -313,7 +313,7 @@ pub fn run_ut_lifecycle(
     mut ui: bloodbath.ui.SessionUI,
     metrics: MetricsRecorder,
     task: str,
-) -> (TurnOutcome, GatesReport, QcAssessment) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, http.Client } {
+) -> (TurnOutcome, GatesReport, QcAssessment) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc, http.Client } {
     let snap = capture_git_snapshot(executor.ctx)
     if !ui.silent {
         bloodbath.ui.print_info("[UT] Phase 1: Implementing task...")
@@ -414,7 +414,7 @@ pub fn run_ut_lifecycle(
 }
 
 /// Execute `bloodbath run ...` non-interactively and return the contract exit code (0/1/2/3).
-pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, http.Client } {
+pub fn execute_headless_run(args: RunArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, std.os.Libc, http.Client } {
     let task: str = match args.task {
         .Some(t) => t,
         .None => bloodbath.ui.read_all_stdin(),

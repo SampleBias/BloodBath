@@ -288,7 +288,7 @@ pub fn pick_model(
     mut catalog: bloodbath.client.ModelCatalog,
     title: str,
     current: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, http.Client } {
+) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.os.Libc, std.sys.Fs, std.sys.Clock, http.Client } {
     let list = ModelList {}
     list.rebuild(catalog.models)
     loop {

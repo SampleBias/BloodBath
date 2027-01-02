@@ -17,6 +17,7 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.sys.FsSys,
         std.os.ExitCleanup,
+        std.os.Libc,
         std.tasks.PoolTasks,
         http.DnsLookup,
         tls.Unaudited,
@@ -46,7 +47,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, std.os.ExitCleanup, http.Client } {
+priv fn run_interactive_repl() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Tty, std.os.Libc, std.os.ExitCleanup, http.Client } {
     let cfg = try { Config.load()? } catch {
         std.sys.IoError { .. } => {
             bloodbath.ui.print_error("Failed to initialize ~/.bloodbath configuration directory.")

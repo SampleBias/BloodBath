@@ -82,6 +82,7 @@ test "end-to-end stubbed run_turn executes read_file tool call and returns final
         std.sys.SystemProcess,
         std.sys.Stdio.Capture,
         std.sys.Tty.Live,
+        std.os.Libc,
         http.Client.Stub(move stub_cfg),
     } {
         std.sys.Fs.make_dir_all("/demo/src")?

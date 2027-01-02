@@ -186,9 +186,9 @@ pub fn exec_explain_blood_diagnostic(
         return text
     }
 
-    // 3. Search installed toolchain's `share/skill/references/errors.md` if present.
+    // 3. Fall back to the default installation's reference for individual error codes.
     if std.sys.home_dir() is .Some(home) {
-        let ref_path = std.path.join_in(std.path.host_flavor(), home, ".blood/toolchains/v0.0.28/share/skill/references/errors.md")
+        let ref_path = std.path.join_in(std.path.host_flavor(), home, ".blood/default/share/skill/references/errors.md")
         let ref_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ref_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
         if ref_opt is .Some(text) {
             let matches: Vec<str> = []
